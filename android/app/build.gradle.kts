@@ -14,8 +14,8 @@ android {
         applicationId = "com.videodl.app"
         minSdk = 29                 // Android 10+：可以免权限写入「下载」文件夹
         targetSdk = 36
-        versionCode = 16
-        versionName = "2.5.6"
+        versionCode = 17
+        versionName = "2.6.0"
         ndk {
             abiFilters += listOf("arm64-v8a")     // 手机基本都是 arm64，只打这一种，安装包小一半
         }
@@ -89,7 +89,7 @@ val buildPanEngine = tasks.register<Exec>("buildPanEngine") {
 tasks.named("preBuild") { dependsOn(buildPanEngine) }
 
 // 内置的解析内核版本：和电脑版一致；yt-dlp-ejs（YouTube 验证脚本）必须和 yt-dlp 配套，升级时两个一起改
-val ytDlpVersion = "2026.10.26"
+val ytDlpVersion = "2026.11.23"
 val ytDlpEjsVersion = "0.8.0"
 
 // 解析核心直接复用电脑版源码：构建前把需要的文件同步进来（电脑版改了，手机版重新编译就会带上）
