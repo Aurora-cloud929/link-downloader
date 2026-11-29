@@ -19,6 +19,7 @@ import time
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
+from . import APP_VERSION
 from .bilibili import DATA_DIR as USER_DIR
 from .config import ROOT
 
@@ -28,7 +29,8 @@ DATA_DIR = os.path.join(USER_DIR, 'pan')
 OLD_PANDL_DIR = os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'PanDL')
 
 # 平台 ID → 名称（顺序就是界面里的顺序）
-PROVIDERS = {'baidu': '百度网盘', 'quark': '夸克网盘', 'pan123': '123云盘', 'mega': 'Mega'}
+PROVIDERS = {'baidu': '百度网盘', 'quark': '夸克网盘', 'pan123': '123云盘', 'mega': 'Mega',
+             'telegram': 'Telegram'}       # Telegram 频道也由这个引擎解析和下载（界面在 tg_ui.py）
 LOGIN_PROVIDERS = ('baidu', 'quark', 'pan123')       # Mega 不需要登录
 PROVIDER_BY_NAME = {v: k for k, v in PROVIDERS.items()}
 
@@ -90,6 +92,7 @@ class Engine(QObject):
     progress = Signal(dict)          # 每 0.5 秒：运行中任务的进度
     add_progress = Signal(dict)      # 添加大文件夹时读取目录的进度
     list_progress = Signal(dict)     # 点开大文件夹时读取的进度：{sessionId, dirId, loaded, total, entries?}
+    tg_scan_progress = Signal(dict)  # Telegram 频道「全部扫描」的进度：{sessionId, kind, loaded, total}
     captcha = Signal()               # 有验证码等待输入
     failed = Signal(str)             # 引擎没能启动或意外退出
     _message = Signal(object)        # 读线程 → 界面线程
@@ -125,7 +128,7 @@ class Engine(QObject):
         os.makedirs(DATA_DIR, exist_ok=True)
         try:
             self.proc = subprocess.Popen(
-                [exe, '-data', DATA_DIR, '-download', download_dir],
+                [exe, '-data', DATA_DIR, '-download', download_dir, '-app-version', APP_VERSION],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except OSError as e:
@@ -192,6 +195,10 @@ class Engine(QObject):
 
     def cancel(self, rid):
         self._callbacks.pop(rid, None)
+        self._send({'id': 0, 'method': 'cancel', 'params': {'request': rid}})
+
+    def interrupt(self, rid):
+        """让引擎停下一个还在进行的请求，但仍然等它的回复（例如停止扫描频道：已经扫到的还要拿回来）。"""
         self._send({'id': 0, 'method': 'cancel', 'params': {'request': rid}})
 
     def _send(self, msg):
@@ -281,6 +288,8 @@ class Engine(QObject):
             self.add_progress.emit(data)
         elif ev == 'listProgress':
             self.list_progress.emit(data)
+        elif ev == 'tgScanProgress':
+            self.tg_scan_progress.emit(data)
         elif ev == 'captcha':
             self.captcha.emit()
         elif ev == 'fatal':

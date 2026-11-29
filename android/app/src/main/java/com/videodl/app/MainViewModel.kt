@@ -643,7 +643,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 第一次下载时提醒一次：允许后台运行，锁屏后才不会被系统限速 */
-    private fun maybeAskBattery() {
+    fun maybeAskBattery() {
         refreshBattery()
         if (!bgUnrestricted && !prefs.getBoolean("asked_battery", false)) {
             prefs.edit().putBoolean("asked_battery", true).apply()
@@ -808,30 +808,37 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // ------------------------------------------------------------ 解析
 
-    /** 从输入框 / 分享过来的文字里提取链接并解析：网盘分享交给网盘引擎，其余的交给视频解析。 */
+    /** 从输入框 / 分享过来的文字里提取链接并解析：网盘分享交给网盘引擎，Telegram 频道交给 Telegram 部分（同一个引擎），
+     *  其余的交给视频解析。 */
     fun submit(text: String) {
         viewModelScope.launch(Dispatchers.IO) {
             awaitReady()
-            val urls = PyBridge.extractUrls(text).filter { !PanModel.isPanUrl(it) }
+            val urls0 = PyBridge.extractUrls(text)
+            val urls = urls0.filter { !PanModel.isPanUrl(it) && !TgModel.isTgUrl(it) }
             val hasPan = PanModel.hasPanLink(text)
-            if (hasPan) {
+            val hasTg = TgModel.hasTgLink(text)
+            if (hasPan || hasTg) {
+                // 刚打开 App（尤其是刚更新完第一次打开）时引擎可能还在启动：最多等 20 秒
                 var waited = 0
-                while (!PanEngine.alive && waited++ < 50) delay(100)      // 刚打开 App 时引擎可能还在启动
+                while (!PanEngine.alive && PanEngine.error.isEmpty() && waited++ < 200) delay(100)
             }
             val shares = if (hasPan) PanEngine.detect(text) else emptyList()
+            // 引擎还没起来时也先放一张卡片（打不开会显示「重试」），不要把分享过来的链接丢掉
+            val tgLinks = if (hasTg) tg.detect(text).ifEmpty { tg.fallbackLinks(urls0) } else emptyList()
             withContext(Dispatchers.Main) {
-                if (urls.isEmpty() && shares.isEmpty()) {
-                    toast(if (hasPan) PanEngine.error.ifEmpty { "网盘解析组件还没启动好，请稍后再试" } else "没有识别到链接")
+                if (urls.isEmpty() && shares.isEmpty() && tgLinks.isEmpty()) {
+                    toast(if (hasPan || hasTg) PanEngine.error.ifEmpty { "解析组件还没启动好，请稍后再试" } else "没有识别到链接")
                     return@withContext
                 }
                 if (fresh) {        // 新的一批：清掉之前的解析结果（下载不受影响）
                     items.clear()
                     pan.clear()
+                    tg.clear()
                     fresh = false
                 }
                 val nv = if (urls.isNotEmpty()) submitUrls(urls, quiet = true) else 0
-                val np = pan.addShares(shares)
-                val total = urls.size + shares.size
+                val np = pan.addShares(shares) + tg.addLinks(tgLinks)
+                val total = urls.size + shares.size + tgLinks.size
                 toast(if (nv + np == 0) "这些链接已经在列表里了"
                       else "开始解析 ${nv + np} 个链接" + if (total > nv + np) "（${total - nv - np} 个已在列表中）" else "")
             }
@@ -842,6 +849,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (fresh && urls.isNotEmpty()) {       // 新的一批：清掉之前的解析结果（下载不受影响）
             items.clear()
             pan.clear()
+            tg.clear()
             fresh = false
         }
         val known = items.map { it.url }.toSet()
@@ -960,12 +968,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun remove(item: VideoItem) {
         items.remove(item)
-        if (items.isEmpty() && pan.shares.isEmpty()) { fresh = false; refreshGreeting(force = true) }
+        if (items.isEmpty() && pan.shares.isEmpty() && tg.shares.isEmpty()) { fresh = false; refreshGreeting(force = true) }
     }
 
     fun clearItems() {
         items.clear()
         pan.clear()
+        tg.clear()
         fresh = false
         refreshGreeting(force = true)
     }
@@ -975,7 +984,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     fun newSession() {
-        if (items.isNotEmpty() || pan.shares.isNotEmpty()) fresh = true
+        if (items.isNotEmpty() || pan.shares.isNotEmpty() || tg.shares.isNotEmpty()) fresh = true
         refreshGreeting(force = true)
     }
 
@@ -1029,6 +1038,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // 网盘分享：还没下载过、不用先登录的，按勾选的文件下载
         pan.shares.filter { it.state == "list" && it.note.isEmpty() && it.batchIds.isEmpty() && !it.adding && pan.picked(it).isNotEmpty() }
             .forEach { pan.download(it); n++ }
+        // Telegram 频道：按勾选的文件下载（已经点过下载的不重复）
+        tg.shares.filter { it.state == "list" && it.batchIds.isEmpty() && !it.adding && it.picked().isNotEmpty() }
+            .forEach { tg.download(it); n++ }
         items.filter { it.state == "ok" }.forEach { item ->
             val busy = tasks.any { it.item === item && it.optIndex == item.selected && (it.active || it.status == "done") }
             when {
@@ -1282,6 +1294,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 网盘分享、网盘下载、网盘账号（引擎在这里启动） */
     val pan = PanModel(this, app)
+    val tg = TgModel(this, app)            // Telegram 频道 / 群组（和网盘共用引擎）
+
+    /** 加 1 时界面回到首页（从设置里打开「我加入的频道」选好之后） */
+    var homeRequest by mutableIntStateOf(0)
+        private set
+
+    /** 从「我加入的频道和群组」里选的：放进首页（和粘贴链接一样） */
+    fun openTelegramLinks(links: List<org.json.JSONObject>) {
+        if (fresh) {
+            items.clear()
+            pan.clear()
+            tg.clear()
+            fresh = false
+        }
+        val n = tg.addLinks(links)
+        homeRequest++
+        if (n == 0) toast("已经在解析列表里了")
+    }
 
     // ------------------------------------------------------------ 抓评论（见 CommentUi.kt）
     var commentOpts by mutableStateOf(CommentOpts.fromJson(prefs.getString("comment_opts", null)))

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 )
 
 var (
@@ -28,6 +29,34 @@ func (e *HTTPError) Error() string {
 		return "服务器返回 " + e.Status
 	}
 	return fmt.Sprintf("服务器返回 %d", e.Code)
+}
+
+// ThrottleError 表示平台要求等一段时间再请求（如 Telegram 的 FLOOD_WAIT）：连接会至少等 Wait 再重试。
+type ThrottleError struct {
+	Wait time.Duration
+	Msg  string
+}
+
+func (e *ThrottleError) Error() string {
+	if e.Msg != "" {
+		return e.Msg
+	}
+	return fmt.Sprintf("请求太频繁，%d 秒后重试", int(e.Wait.Seconds()+0.5))
+}
+
+// RefreshError 表示下载凭证失效了（如 Telegram 的 FILE_REFERENCE_EXPIRED）：引擎会重新获取来源再继续。
+type RefreshError struct{ Err error }
+
+func (e *RefreshError) Error() string { return e.Err.Error() }
+func (e *RefreshError) Unwrap() error { return e.Err }
+
+// throttleWait 返回 err 里要求的等待时间（不是 ThrottleError 时为 0）。
+func throttleWait(err error) time.Duration {
+	var te *ThrottleError
+	if errors.As(err, &te) {
+		return te.Wait
+	}
+	return 0
 }
 
 // PermanentError 表示重试也没用的错误（比如磁盘写满、文件不存在），任务不会自动重试。
@@ -66,6 +95,14 @@ func classify(err error) errKind {
 	}
 	if IsPermanent(err) || errors.Is(err, context.Canceled) {
 		return kindFatal
+	}
+	var te *ThrottleError
+	if errors.As(err, &te) {
+		return kindThrottle
+	}
+	var re *RefreshError
+	if errors.As(err, &re) {
+		return kindRefresh
 	}
 	var he *HTTPError
 	if errors.As(err, &he) {

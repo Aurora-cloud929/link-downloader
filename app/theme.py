@@ -90,7 +90,7 @@ PLATFORM_COLORS = {
     'B站': '#fb7299', 'B站番剧': '#fb7299', '抖音': '#4b4b52', '快手': '#ff5000', 'YouTube': '#ff0033',
     'X': '#6b7280', 'TikTok': '#fe2c55', '微博': '#e6162d', '小红书': '#ff2442', 'Instagram': '#c13584',
     'Vimeo': '#1ab7ea', 'Facebook': '#1877f2', 'Twitch': '#9146ff', '西瓜视频': '#ff3b30',
-    '百度网盘': '#06a7ff', '夸克网盘': '#4f6bf6', '123云盘': '#5a7cfa', 'Mega': '#d9272e',
+    '百度网盘': '#06a7ff', '夸克网盘': '#4f6bf6', '123云盘': '#5a7cfa', 'Mega': '#d9272e', 'Telegram': '#2aabee',
 }
 
 # 任务状态 → 颜色令牌
@@ -423,6 +423,12 @@ QTreeWidget#panTree {{ background: {p['surface']}; border: 1px solid {p['border'
     outline: 0; }}
 QTreeWidget#panTree::item {{ height: 30px; color: {p['text']}; border: none; }}
 QTreeWidget#panTree::item:hover {{ background: {p['hover']}; }}
+/* Telegram 频道里的文件列表（带缩略图，行高一些） */
+QTreeWidget#tgList {{ background: {p['surface']}; border: 1px solid {p['border']}; border-radius: 10px; padding: 4px;
+    outline: 0; }}
+QTreeWidget#tgList::item {{ height: 46px; color: {p['text']}; border: none; }}
+QTreeWidget#tgList::item:hover {{ background: {p['hover']}; }}
+QTreeWidget#tgList::item:selected {{ background: {p['selected']}; color: {p['text']}; }}
 QTreeView::indicator {{ width: 16px; height: 16px; border-radius: 4px; border: 1px solid {p['border_focus']};
     background: {p['field']}; }}
 QTreeView::indicator:checked {{ border: none; background: {p['primary']}; image: url({ic['check']}); }}

@@ -206,13 +206,13 @@ object Notifier {
     }
 
     /** 网盘的一批文件下完了（点通知打开系统的「下载」文件夹） */
-    fun panDone(ctx: Context, title: String, count: Int, dir: String) {
+    fun panDone(ctx: Context, title: String, count: Int, dir: String, what: String = "网盘") {
         val view = Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val pi = PendingIntent.getActivity(ctx, title.hashCode(), view, PendingIntent.FLAG_IMMUTABLE)
         val where = dir.substringAfter("/Download/", dir)
         notify(ctx, 5000 + (title.hashCode() and 0xfff), NotificationCompat.Builder(ctx, CH_RESULT)
             .setSmallIcon(R.drawable.ic_stat_download)
-            .setContentTitle("网盘下载完成 · $count 个文件")
+            .setContentTitle("${what}下载完成 · $count 个文件")
             .setContentText("$title（已存到 下载/$where）")
             .setContentIntent(pi)
             .setAutoCancel(true))

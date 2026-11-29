@@ -58,3 +58,6 @@ local.properties
 /图标设计/二次元头像/*校验.json
 .DS_Store
 Thumbs.db
+
+# Telegram 的 API 凭据（编译时嵌进引擎，见 pan/internal/provider/telegram/builtin/README.md）
+pan/internal/provider/telegram/builtin/api.txt

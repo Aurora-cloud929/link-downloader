@@ -17,9 +17,11 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 
-val PAN_PROVIDERS = linkedMapOf("baidu" to "百度网盘", "quark" to "夸克网盘", "pan123" to "123云盘", "mega" to "Mega")
+val PAN_PROVIDERS = linkedMapOf("baidu" to "百度网盘", "quark" to "夸克网盘", "pan123" to "123云盘", "mega" to "Mega",
+    "telegram" to "Telegram")       // Telegram 频道也由网盘引擎解析和下载（TgModel.kt）
 val PAN_LOGIN_PROVIDERS = listOf("baidu", "quark", "pan123")
-val PAN_LOGOS = mapOf("baidu" to "brand_baidupan", "quark" to "brand_quark", "pan123" to "brand_123pan", "mega" to "brand_mega")
+val PAN_LOGOS = mapOf("baidu" to "brand_baidupan", "quark" to "brand_quark", "pan123" to "brand_123pan", "mega" to "brand_mega",
+    "telegram" to "brand_telegram")
 
 /** 网盘分享里的一个文件 / 文件夹（文件树的一行）。state：勾选状态，文件夹可能是「部分勾选」。 */
 class PanNode(val entry: JSONObject, val depth: Int, val parent: PanNode?) {
@@ -144,12 +146,14 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
             }
         }
         PanEngine.onListProgress = { onListProgress(it) }
+        PanEngine.onTgScanProgress = { vm.tg.onScanProgress(it) }
         PanEngine.onReady = { onReady() }
         PanEngine.start(app)
     }
 
     private fun onReady() {
         refreshAccounts()
+        vm.tg.onReady()
         if (!started) {
             started = true
             // 上次就已经全部下完的批次：和视频一样，重新打开 App 后不再列在「下载」页
@@ -159,6 +163,12 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
             }
             saveBatches()
         }
+    }
+
+    /** Telegram 的一批下载（TgModel.download）也放进这里，和网盘的批次一起显示进度 */
+    fun addBatch(b: PanBatch) {
+        batches.add(b)
+        saveBatches()
     }
 
     private fun saveBatches() {
@@ -407,6 +417,7 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
 
     private fun checkBatches() {
         if (!PanEngine.alive || !PanEngine.tasksLoaded) return
+        vm.tg.onTasks()
         var changed = false
         for (b in batches.toList()) {
             if (b.state != "active") continue
@@ -416,8 +427,9 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
             if (st.done == st.total) {
                 b.state = "done"
                 changed = true
-                vm.toast("✓ 网盘下载完成：${b.title}")
-                Notifier.panDone(app, b.title, st.total, b.saveDir)
+                val what = if (b.provider == "telegram") "Telegram" else "网盘"
+                vm.toast("✓ ${what}下载完成：${b.title}")
+                Notifier.panDone(app, b.title, st.total, b.saveDir, what)
                 vm.cloud.batchFinished(b)
             } else if (st.failed > 0 && warned[b.id] != st.failed) {
                 warned[b.id] = st.failed
@@ -443,7 +455,14 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
 
     /** 删除这一批任务；deleteFiles：连同已下载的文件一起删 */
     fun delete(b: PanBatch, deleteFiles: Boolean) {
-        PanEngine.call("removeMany", JSONObject().put("ids", JSONArray(b.taskIds)).put("deleteFile", deleteFiles))
+        val paths = if (deleteFiles) b.tasks().mapNotNull { it.filePath.takeIf { p -> p.isNotEmpty() } } else emptyList()
+        PanEngine.call("removeMany", JSONObject().put("ids", JSONArray(b.taskIds)).put("deleteFile", deleteFiles)) { _, _ ->
+            // 文件删掉了：让相册 / 音乐 App 里也去掉（扫描一个已经不存在的文件 = 从系统媒体库里删掉这一条）
+            if (paths.isNotEmpty()) {
+                runCatching { android.media.MediaScannerConnection.scanFile(app, paths.toTypedArray(), null, null) }
+                vm.tg.onFilesDeleted(paths)
+            }
+        }
         batches.remove(b)
         shares.forEach { it.batchIds.remove(b.id) }
         saveBatches()

@@ -18,7 +18,7 @@ import time
 from .config import DATA
 
 DB_PATH = os.path.join(DATA, 'history.db')
-SCHEMA = 4
+SCHEMA = 5
 VIDEO, PAN = 'video', 'pan'
 
 # 内置分区：(平台键, 名称, 图标, 类别)；记录里的平台名 → 平台键
@@ -26,9 +26,10 @@ BUILTIN_SECTIONS = [('bilibili', 'B站', 'brand_bilibili', VIDEO), ('x', 'X', 'b
                     ('youtube', 'YouTube', 'brand_youtube', VIDEO), ('douyin', '抖音', 'brand_douyin', VIDEO),
                     ('kuaishou', '快手', 'brand_kuaishou', VIDEO),
                     ('baidu', '百度网盘', 'brand_baidupan', PAN), ('quark', '夸克网盘', 'brand_quark', PAN),
-                    ('pan123', '123云盘', 'brand_123pan', PAN), ('mega', 'Mega', 'brand_mega', PAN)]
+                    ('pan123', '123云盘', 'brand_123pan', PAN), ('mega', 'Mega', 'brand_mega', PAN),
+                    ('telegram', 'Telegram', 'brand_telegram', PAN)]       # 5：Telegram 频道（2.6.0）
 PLATFORM_KEYS = {'B站': 'bilibili', 'B站番剧': 'bilibili', 'X': 'x', 'YouTube': 'youtube', '抖音': 'douyin', '快手': 'kuaishou',
-                 '百度网盘': 'baidu', '夸克网盘': 'quark', '123云盘': 'pan123', 'Mega': 'mega'}
+                 '百度网盘': 'baidu', '夸克网盘': 'quark', '123云盘': 'pan123', 'Mega': 'mega', 'Telegram': 'telegram'}
 
 _COLS = ('id', 'title', 'platform', 'uploader', 'url', 'quality', 'filepath', 'size', 'ts', 'section_id', 'orig_title',
          'kind', 'count')

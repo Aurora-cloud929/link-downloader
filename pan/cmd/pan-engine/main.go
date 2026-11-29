@@ -6,11 +6,12 @@
 //
 //	标准输入：请求 {"id":1,"method":"openShare","params":{...}}（id 为 0 表示不需要回复）
 //	标准输出：回复 {"id":1,"result":...} 或 {"id":1,"error":"..."}；
-//	          事件 {"event":"ready"|"tasks"|"progress"|"addProgress"|"listProgress"|"captcha"|"fatal","data":...}
+//	          事件 {"event":"ready"|"tasks"|"progress"|"addProgress"|"listProgress"|"tgScanProgress"|"captcha"|"fatal","data":...}
 //	标准错误：日志
 //
 // 标准输入关闭（界面退出或崩溃）时保存进度后退出；也可以发 shutdown 请求。
 // 业务逻辑都在 internal/core（和原来的 PanDL 网盘下载器同一套），这里只做转发。
+// Telegram 频道（tg 开头的方法）在 internal/provider/telegram，下载也走同一个队列。
 package main
 
 import (
@@ -24,19 +25,23 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 
 	"pandl/internal/config"
 	"pandl/internal/core"
+	"pandl/internal/provider/telegram"
 	"pandl/internal/queue"
 	"pandl/internal/share"
 )
 
-const version = "1.0.0"
+const version = "1.1.0"
 
 func main() {
 	dataDir := flag.String("data", "", "保存任务、账号和设置的目录")
 	downloadDir := flag.String("download", "", "默认下载目录")
+	appVersion := flag.String("app-version", "", "软件版本（Telegram 的「设备」列表里显示）")
 	flag.Parse()
 	log.SetOutput(os.Stderr)
 	log.SetFlags(log.Ltime)
@@ -73,10 +78,12 @@ func main() {
 		Defaults:    config.Defaults(*downloadDir),
 		Events:      bridge,
 		Protector:   prot, // nil = 本平台默认（Windows 为 DPAPI）
+		AppVersion:  *appVersion,
 	})
 	if err != nil {
 		fatal("网盘下载核心启动失败：" + err.Error())
 	}
+	c.Telegram.SetEvents(bridge)
 	c.Start()
 	s := &server{core: c, out: out, inflight: map[int64]context.CancelFunc{}}
 	s.base, s.stop = context.WithCancel(context.Background())
@@ -164,6 +171,15 @@ type params struct {
 	Code       string           `json:"code"`
 	Settings   *config.Settings `json:"settings"`
 	Request    int64            `json:"request"`
+	// Telegram
+	URL      string `json:"url"`
+	Kind     string `json:"kind"`
+	Limit    int    `json:"limit"`
+	Phone    string `json:"phone"`
+	Password string `json:"password"`
+	APIID    int    `json:"apiId"`
+	APIHash  string `json:"apiHash"`
+	Proxy    string `json:"proxy"`
 }
 
 type server struct {
@@ -183,6 +199,7 @@ var inline = map[string]bool{
 	"listTasks": true, "pause": true, "resume": true, "pauseMany": true, "resumeMany": true,
 	"pauseAll": true, "resumeAll": true, "clearCompleted": true, "retryFailed": true,
 	"getSettings": true, "saveSettings": true, "pendingCaptchas": true, "submitCaptcha": true, "cancelCaptcha": true,
+	"debugStacks": true, "tgStatus": true, "tgConfig": true, "tgLoginState": true, "tgCancelLogin": true, "tgDetect": true, "tgClose": true,
 }
 
 func (s *server) handle(req request) {
@@ -242,6 +259,9 @@ func (s *server) dispatch(ctx context.Context, method string, p params) (any, er
 	switch method {
 	case "ping":
 		return version, nil
+	case "debugStacks": // 排查卡住的问题：返回所有 goroutine 的调用栈
+		buf := make([]byte, 4<<20)
+		return string(buf[:runtime.Stack(buf, true)]), nil
 	case "cancel": // 取消一个还在进行的请求（例如关掉了还在读取的分享）
 		s.mu.Lock()
 		cancel := s.inflight[p.Request]
@@ -320,6 +340,71 @@ func (s *server) dispatch(ctx context.Context, method string, p params) (any, er
 	case "cancelCaptcha":
 		return nil, c.CancelCaptcha(p.ID)
 	}
+	if strings.HasPrefix(method, "tg") {
+		return s.telegram(ctx, method, p)
+	}
+	return nil, fmt.Errorf("未知的方法：%s", method)
+}
+
+// telegram 处理 Telegram 相关的请求。
+func (s *server) telegram(ctx context.Context, method string, p params) (any, error) {
+	t := s.core.Telegram
+	switch method {
+	case "tgStatus":
+		return t.Status(), nil
+	case "tgConfig": // 连接 Telegram 用的代理（界面算好的：自己填的代理，或者系统代理）
+		t.SetProxy(p.Proxy)
+		return nil, nil
+	case "tgSetApi":
+		if err := t.SetAPI(ctx, p.APIID, p.APIHash); err != nil {
+			return nil, err
+		}
+		return t.Status(), nil
+	case "tgDetect":
+		links := telegram.FindLinks(p.Text)
+		if links == nil {
+			links = []telegram.Link{}
+		}
+		return links, nil
+
+	// 登录
+	case "tgLoginQR":
+		return t.StartQR(ctx)
+	case "tgLoginState":
+		return t.LoginState(), nil
+	case "tgSendCode":
+		return t.SendCode(ctx, p.Phone)
+	case "tgResendCode":
+		return t.ResendCode(ctx)
+	case "tgSignIn":
+		return t.SignIn(ctx, p.Code)
+	case "tgPassword":
+		return t.Password(ctx, p.Password)
+	case "tgCancelLogin":
+		t.CancelLogin()
+		return nil, nil
+	case "tgLogout":
+		return nil, t.Logout(ctx)
+
+	// 频道
+	case "tgDialogs":
+		return t.Dialogs(ctx)
+	case "tgOpen":
+		l, ok := telegram.ParseLink(p.URL)
+		if !ok {
+			return nil, errors.New("不是 Telegram 频道 / 消息链接")
+		}
+		return t.Open(ctx, l)
+	case "tgScan":
+		return t.Scan(ctx, p.SessionID, p.Kind, p.Limit)
+	case "tgThumbs":
+		return t.Thumbs(ctx, p.SessionID, p.IDs)
+	case "tgDownload":
+		return s.core.AddTelegramTasks(p.SessionID, p.IDs, p.SaveDir)
+	case "tgClose":
+		t.CloseSession(p.SessionID)
+		return nil, nil
+	}
 	return nil, fmt.Errorf("未知的方法：%s", method)
 }
 
@@ -359,7 +444,8 @@ type bridge struct {
 	gone     map[string]bool
 	progress *queue.Progress
 	addProg  *core.AddProgress
-	listProg map[string]core.ListProgress // 文件夹 → 读取进度（只留最新的）
+	listProg map[string]core.ListProgress     // 文件夹 → 读取进度（只留最新的）
+	scanProg map[string]telegram.ScanProgress // Telegram 频道的分类 → 扫描进度（只留最新的）
 	captcha  bool
 	wake     chan struct{}
 	quit     chan struct{}
@@ -402,9 +488,9 @@ func (b *bridge) signal() {
 func (b *bridge) flush() {
 	b.mu.Lock()
 	changed := tasksChanged{Updated: b.updated, Removed: b.removed}
-	progress, addProg, listProg, captcha := b.progress, b.addProg, b.listProg, b.captcha
+	progress, addProg, listProg, scanProg, captcha := b.progress, b.addProg, b.listProg, b.scanProg, b.captcha
 	b.index, b.gone = map[string]int{}, map[string]bool{}
-	b.updated, b.removed, b.progress, b.addProg, b.listProg, b.captcha = nil, nil, nil, nil, nil, false
+	b.updated, b.removed, b.progress, b.addProg, b.listProg, b.scanProg, b.captcha = nil, nil, nil, nil, nil, nil, false
 	b.mu.Unlock()
 	if len(changed.Updated) > 0 || len(changed.Removed) > 0 {
 		if changed.Updated == nil {
@@ -423,6 +509,9 @@ func (b *bridge) flush() {
 	}
 	for _, p := range listProg {
 		b.out.send(event{Event: "listProgress", Data: p})
+	}
+	for _, p := range scanProg {
+		b.out.send(event{Event: "tgScanProgress", Data: p})
 	}
 	if captcha {
 		b.out.send(event{Event: "captcha"})
@@ -487,6 +576,17 @@ func (b *bridge) ListProgress(p core.ListProgress) {
 		b.listProg = map[string]core.ListProgress{}
 	}
 	b.listProg[p.SessionID+"\x00"+p.DirID] = p
+	b.mu.Unlock()
+	b.signal()
+}
+
+// ScanProgress：Telegram 频道「扫描全部」的进度（合并到下一批）。
+func (b *bridge) ScanProgress(p telegram.ScanProgress) {
+	b.mu.Lock()
+	if b.scanProg == nil {
+		b.scanProg = map[string]telegram.ScanProgress{}
+	}
+	b.scanProg[p.SessionID+"\x00"+p.Kind] = p
 	b.mu.Unlock()
 	b.signal()
 }

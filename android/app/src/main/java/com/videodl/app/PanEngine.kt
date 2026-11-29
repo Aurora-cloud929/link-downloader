@@ -71,6 +71,8 @@ object PanEngine {
     var onAddProgress: ((JSONObject) -> Unit)? = null
     /** 读取大文件夹的进度：第一次带着第一页（先显示出来），之后只有读到的条数 */
     var onListProgress: ((JSONObject) -> Unit)? = null
+    /** Telegram 频道「全部扫描」的进度：{sessionId, kind, loaded, total} */
+    var onTgScanProgress: ((JSONObject) -> Unit)? = null
     var onReady: (() -> Unit)? = null
 
     val activeCount get() = tasks.values.count { it.active }
@@ -98,7 +100,8 @@ object PanEngine {
         if (!exe.exists()) { fail("找不到网盘解析组件"); return }
         val data = File(ctx.filesDir, "pan").apply { mkdirs() }
         val key = runCatching { PanKey.get(ctx) }.onFailure { Log.w(TAG, "账号密钥", it) }.getOrNull()
-        val pb = ProcessBuilder(exe.path, "-data", data.path, "-download", downloadRoot().path)
+        val ver = runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: ""
+        val pb = ProcessBuilder(exe.path, "-data", data.path, "-download", downloadRoot().path, "-app-version", ver)
         if (key != null) pb.environment()["PAN_ENGINE_KEY"] = key
         val p = try {
             pb.start()
@@ -153,6 +156,11 @@ object PanEngine {
 
     fun cancel(requestId: Long) {
         callbacks.remove(requestId)
+        send(JSONObject().put("id", 0).put("method", "cancel").put("params", JSONObject().put("request", requestId)).toString() + "\n")
+    }
+
+    /** 让引擎停下一个还在进行的请求，但仍然等它的回复（停止扫描频道：已经扫到的还要拿回来）。 */
+    fun interrupt(requestId: Long) {
         send(JSONObject().put("id", 0).put("method", "cancel").put("params", JSONObject().put("request", requestId)).toString() + "\n")
     }
 
@@ -247,6 +255,7 @@ object PanEngine {
             }
             "addProgress" -> (data as? JSONObject)?.let { onAddProgress?.invoke(it) }
             "listProgress" -> (data as? JSONObject)?.let { onListProgress?.invoke(it) }
+            "tgScanProgress" -> (data as? JSONObject)?.let { onTgScanProgress?.invoke(it) }
             "captcha" -> onCaptcha?.invoke()
             "fatal" -> fail(data?.toString() ?: "网盘解析组件出错")
         }

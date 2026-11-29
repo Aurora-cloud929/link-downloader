@@ -164,6 +164,7 @@ fun App(vm: MainViewModel, activity: ComponentActivity) {
     }
     VdTheme(vm.themeMode, vm.darkOled, vm.fontScale / 100f) { CompositionLocalProvider(LocalShowTips provides vm.showTips) {
         var page by rememberSaveable { mutableStateOf("home") }
+        LaunchedEffect(vm.homeRequest) { if (vm.homeRequest > 0) page = "home" }
         val drawer = rememberDrawerState(DrawerValue.Closed)
         val scope = rememberCoroutineScope()
         val focus = remember { FocusRequester() }
@@ -224,6 +225,8 @@ fun App(vm: MainViewModel, activity: ComponentActivity) {
         vm.movingParse?.let { ParseMoveDialog(it, vm) }
         vm.sectionEditor?.let { SectionDialog(it, vm) }
         vm.pan.login?.let { PanLoginDialog(it, vm) }
+        vm.tg.login?.let { TgLoginDialog(it, vm) }
+        vm.tg.picker?.let { TgPickerDialog(it, vm) }
         vm.pan.captcha?.let { PanCaptchaDialog(it, vm) }
     } }
 }
@@ -380,7 +383,7 @@ private fun HomeScreen(vm: MainViewModel, focus: FocusRequester, openDrawer: () 
             }
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            if ((vm.items.isEmpty() && vm.pan.shares.isEmpty()) || vm.fresh) EmptyHome(vm) else ResultList(vm)
+            if ((vm.items.isEmpty() && vm.pan.shares.isEmpty() && vm.tg.shares.isEmpty()) || vm.fresh) EmptyHome(vm) else ResultList(vm)
         }
         Composer(vm, focus)
     }
@@ -393,7 +396,7 @@ private fun EmptyHome(vm: MainViewModel) {
         Spark(46.dp, busy = !vm.ready)       // 首次启动准备解析引擎时，星芒在「思考」
         Spacer(Modifier.height(18.dp))
         Text(vm.greeting, fontFamily = Serif, fontSize = 30.sp, lineHeight = 40.sp, color = P.text, textAlign = TextAlign.Center)
-        val n = vm.items.size + vm.pan.shares.size
+        val n = vm.items.size + vm.pan.shares.size + vm.tg.shares.size
         if (vm.fresh && n > 0) {
             Spacer(Modifier.height(22.dp))
             OutlineButton("回到刚才的 $n 个解析结果", icon = LineIcons.List) { vm.backToResults() }
@@ -410,18 +413,23 @@ private fun ResultList(vm: MainViewModel) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 4.dp)) {
                 val ok = vm.items.count { it.state == "ok" }
                 val shares = vm.pan.shares
-                val busy = vm.items.count { it.state == "parsing" } + shares.count { it.state == "opening" }
+                val channels = vm.tg.shares
+                val busy = vm.items.count { it.state == "parsing" } + shares.count { it.state == "opening" } +
+                    channels.count { it.state == "opening" }
                 Column(Modifier.weight(1f)) {
                     Text("解析结果", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = P.text)
                     Text(listOfNotNull(if (vm.items.isNotEmpty()) "$ok / ${vm.items.size} 个视频" else null,
-                        if (shares.isNotEmpty()) "${shares.size} 个网盘分享" else null).joinToString(" · ") +
+                        if (shares.isNotEmpty()) "${shares.size} 个网盘分享" else null,
+                        if (channels.isNotEmpty()) "${channels.size} 个 Telegram 频道" else null).joinToString(" · ") +
                         if (busy > 0) " · 正在解析 $busy 个" else "", fontSize = 12.sp, color = P.text3)
                 }
                 RoundIcon(LineIcons.Trash, { vm.clearItems() }, size = 38.dp, iconSize = 19.dp)
                 Spacer(Modifier.width(4.dp))
-                PrimaryButton("全部下载", icon = LineIcons.Download, enabled = ok > 0 || shares.any { it.state == "list" }) { vm.downloadAll() }
+                PrimaryButton("全部下载", icon = LineIcons.Download, enabled = ok > 0 || shares.any { it.state == "list" } ||
+                    channels.any { it.state == "list" }) { vm.downloadAll() }
             }
         }
+        items(vm.tg.shares, key = { "t${it.seq}" }) { TgShareCard(it, vm) }
         items(vm.pan.shares, key = { "p${it.seq}" }) { PanShareCard(it, vm) }
         items(vm.items, key = { "v${it.id}" }) { VideoCard(it, vm) }
     }
@@ -448,7 +456,7 @@ private fun Composer(vm: MainViewModel, focus: FocusRequester) {
                 modifier = Modifier.fillMaxWidth().focusRequester(focus),
                 decorationBox = { inner ->
                     Box {
-                        if (text.isEmpty()) Text("粘贴视频或网盘分享链接…", fontSize = 16.sp, color = P.text4, maxLines = 1,
+                        if (text.isEmpty()) Text("粘贴视频、网盘或 Telegram 链接…", fontSize = 16.sp, color = P.text4, maxLines = 1,
                             overflow = TextOverflow.Ellipsis)
                         inner()
                     }
@@ -461,6 +469,7 @@ private fun Composer(vm: MainViewModel, focus: FocusRequester) {
                         MenuItem(LineIcons.Clipboard, "粘贴剪贴板里的链接") { plusMenu = false; pasteAndParse() }
                         MenuItem(LineIcons.Settings, "下载选项") { plusMenu = false; sheet = true }
                         MenuItem(LineIcons.Globe, "网站登录信息") { plusMenu = false; vm.showCookieManager = true }
+                        MenuItem(LineIcons.BrandTelegram, "我加入的 Telegram 频道") { plusMenu = false; vm.tg.openPicker() }
                     }
                 }
                 Spacer(Modifier.width(8.dp))
@@ -845,7 +854,7 @@ private fun TasksScreen(vm: MainViewModel, back: () -> Unit) {
         }
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (vm.tasks.isEmpty() && vm.pan.batches.isEmpty()) item {
-                EmptyState("还没有下载任务", "在首页粘贴视频或网盘分享链接，点「下载」；下载在后台进行，通知栏显示进度")
+                EmptyState("还没有下载任务", "在首页粘贴视频、网盘或 Telegram 链接，点「下载」；下载在后台进行，通知栏显示进度")
             }
             items(vm.pan.batches.reversed(), key = { "b${it.id}" }) { PanBatchCard(it, vm) }
             items(vm.tasks.reversed(), key = { "t${it.id}" }) { TaskCard(it, vm) }
@@ -1368,7 +1377,7 @@ private fun SettingsScreen(vm: MainViewModel, chooseAvatar: () -> Unit, back: ()
     val sections = listOf(
         Triple("personal", "个人与外观", LineIcons.User) to "头像、称呼、浅色 / 深色、字号与字体",
         Triple("download", "下载", LineIcons.Download) to "清晰度偏好、HDR、字幕、封面、弹幕版",
-        Triple("pan", "网盘", LineIcons.Folder) to "百度、夸克、123 云盘账号，网盘下载速度",
+        Triple("pan", "网盘与 Telegram", LineIcons.Folder) to "百度、夸克、123 云盘和 Telegram 账号，网盘下载速度",
         Triple("cloud", "谷歌云盘", LineIcons.CloudUp) to "把下载的文件备份到谷歌云盘",
         Triple("background", "后台与网站登录", LineIcons.Globe) to "锁屏后继续下载、导入网站登录信息",
         Triple("core", "解析内核", LineIcons.Refresh) to "网站改版解析不了时，在这里更新",
@@ -1469,6 +1478,8 @@ private fun SettingsScreen(vm: MainViewModel, chooseAvatar: () -> Unit, back: ()
             if (section == "pan") {
                 LaunchedEffect(Unit) { vm.pan.refreshAccounts() }
                 SettingsGroup("网盘账号") { PanAccountRows(vm) }
+                Spacer(Modifier.height(16.dp))
+                SettingsGroup("Telegram 账号") { TgAccountRows(vm) }
                 SettingsGroup("网盘下载") { PanSettingRows(vm) }
             }
             if (section == "cloud") SettingsGroup { CloudRows(vm) }

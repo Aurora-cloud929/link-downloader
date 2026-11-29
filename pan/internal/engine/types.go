@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/cipher"
 	"encoding/json"
+	"io"
 	"net/http"
 )
 
@@ -13,6 +14,10 @@ import (
 type Source struct {
 	URL    string
 	Header http.Header
+	// Open 不为 nil 时下载不走 HTTP：每条连接调用它，拿到从 offset 开始的数据（end 是这条连接负责的这一段的结尾，
+	// 读到 end 就够了；流可以比 end 多给，多出的部分不会写入）。Telegram 用：文件要通过它的接口一块一块地读。
+	// 用 Open 时 Size 必须已知。
+	Open func(ctx context.Context, offset, end int64) (io.ReadCloser, error)
 	// Size 是文件大小；小于 0 表示未知，引擎会先发一个探测请求。
 	Size int64
 	// NoRange 为 true 表示已知服务器不支持 Range（只能单连接从头下载）。

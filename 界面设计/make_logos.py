@@ -6,6 +6,7 @@
 - 快手：kuaishou.com 首页引用的官方 logo-text.svg（取左边的图标部分，不要「快手」两个字）
 - B站、抖音：官网只提供 32 像素 / 100 像素的位图图标，放大会糊；用 Simple Icons（CC0）照官方图标绘制的矢量轮廓，
   形状和官网图标一致（见 原始文件/bilibili.ico、douyin_launcher.png 对照）
+- Telegram：Simple Icons（CC0）的「Telegram」矢量轮廓（圆形里的纸飞机，纸飞机镂空），simple-icons@13.21.0/icons/telegram.svg
 - 夸克网盘：pan.quark.cn 页脚的官方单色矢量 logo（quark_footer.svg，取左边的云朵图标，不要文字；
   和页头彩色 logo quark_header.png 是同一个形状）
 - Mega：mega.io 官网的 logo（mega_logo.svg：红色圆 + 白色 M，单色版里 M 镂空）
@@ -184,6 +185,7 @@ LOGOS = {
     'brand_quark': quark_logo,
     'brand_123pan': pan123_logo,
     'brand_mega': mega_logo,
+    'brand_telegram': lambda: simple_icon('telegram', 'Telegram'),
 }
 
 

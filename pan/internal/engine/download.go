@@ -134,6 +134,9 @@ func (d *Download) Run(ctx context.Context) error {
 		return err
 	}
 	size, ranges := src.Size, !src.NoRange
+	if size < 0 && src.Open != nil {
+		return Permanent(errors.New("不知道文件大小，没法下载"))
+	}
 	if size < 0 {
 		info, err := Probe(ctx, d.opts.Client, src.URL, src.Header)
 		if err != nil {
@@ -437,6 +440,9 @@ func (d *Download) worker(ctx context.Context, n int) error {
 			continue
 		case kindThrottle:
 			delay = backoff(fails, 5*time.Second, 60*time.Second)
+			if w := throttleWait(err); w > 0 {
+				delay = w + time.Duration(rand.Int64N(int64(time.Second))) // 平台要求等多久就等多久
+			}
 		default:
 			delay = backoff(fails, 500*time.Millisecond, 30*time.Second)
 		}
@@ -612,45 +618,29 @@ func (d *Download) fetch(ctx context.Context, seg *segment, buf []byte) (progres
 	stall := time.AfterFunc(d.opts.StallTimeout, func() { cancel(errStall) })
 	defer stall.Stop()
 
-	req, err := http.NewRequestWithContext(rctx, http.MethodGet, src.URL, nil)
-	if err != nil {
-		return false, gen, Permanent(err)
-	}
-	for k, v := range src.Header {
-		req.Header[k] = append([]string(nil), v...)
-	}
 	// 服务器限制单次请求大小时（如百度每次最多 4MB），这次请求只要一块，下完后由 worker 再发下一个请求
 	limit := int64(unknownEnd)
 	if ranges && src.MaxChunk > 0 && end != unknownEnd && end-pos > src.MaxChunk {
 		limit = pos + src.MaxChunk
 	}
-	if ranges {
-		if end == unknownEnd {
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", pos))
-		} else {
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", pos, min(end, limit)-1))
-		}
-	}
 	d.active.Add(1)
 	defer d.active.Add(-1)
-	resp, err := d.opts.Client.Do(req)
-	if err != nil {
-		return false, gen, wrapErr(ctx, rctx, err)
-	}
-	defer resp.Body.Close()
-
-	switch resp.StatusCode {
-	case http.StatusPartialContent:
-		if start, _, ok := parseContentRange(resp.Header.Get("Content-Range")); !ok || start != pos {
-			return false, gen, fmt.Errorf("服务器返回的数据范围不对（应从 %d 开始）", pos)
+	var body io.ReadCloser
+	if src.Open != nil {
+		body, err = src.Open(rctx, pos, min(end, limit))
+		if err != nil {
+			return false, gen, wrapErr(ctx, rctx, err)
 		}
-	case http.StatusOK:
-		if pos != 0 || (ranges && !whole) {
-			return false, gen, ErrNoRange
+	} else {
+		body, err = d.request(rctx, src, pos, end, limit, ranges, whole)
+		if err != nil {
+			if rctx.Err() != nil {
+				return false, gen, wrapErr(ctx, rctx, err)
+			}
+			return false, gen, err
 		}
-	default:
-		return false, gen, &HTTPError{Code: resp.StatusCode, Status: resp.Status}
 	}
+	defer body.Close()
 
 	var stream cipher.Stream
 	if src.Decrypt != nil {
@@ -667,7 +657,7 @@ func (d *Download) fetch(ctx context.Context, seg *segment, buf []byte) (progres
 		if end-pos < want {
 			want = end - pos
 		}
-		n, rerr := d.fill(rctx, resp.Body, buf[:want], stall, seg, pos)
+		n, rerr := d.fill(rctx, body, buf[:want], stall, seg, pos)
 		if n > 0 {
 			d.mu.Lock()
 			end = min(seg.end, limit) // 读的过程中这一段可能被别的连接劈走了一半
@@ -711,6 +701,44 @@ func (d *Download) fetch(ctx context.Context, seg *segment, buf []byte) (progres
 			return progressed, gen, wrapErr(ctx, rctx, rerr)
 		}
 	}
+}
+
+// request 发一个 HTTP（Range）请求，返回从 pos 开始的数据流。
+func (d *Download) request(ctx context.Context, src *Source, pos, end, limit int64, ranges, whole bool) (io.ReadCloser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src.URL, nil)
+	if err != nil {
+		return nil, Permanent(err)
+	}
+	for k, v := range src.Header {
+		req.Header[k] = append([]string(nil), v...)
+	}
+	if ranges {
+		if end == unknownEnd {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", pos))
+		} else {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", pos, min(end, limit)-1))
+		}
+	}
+	resp, err := d.opts.Client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		if start, _, ok := parseContentRange(resp.Header.Get("Content-Range")); !ok || start != pos {
+			resp.Body.Close()
+			return nil, fmt.Errorf("服务器返回的数据范围不对（应从 %d 开始）", pos)
+		}
+	case http.StatusOK:
+		if pos != 0 || (ranges && !whole) {
+			resp.Body.Close()
+			return nil, ErrNoRange
+		}
+	default:
+		resp.Body.Close()
+		return nil, &HTTPError{Code: resp.StatusCode, Status: resp.Status}
+	}
+	return resp.Body, nil
 }
 
 // fill 尽量把 buf 读满（读到结尾、出错、或这一段已被别的连接接管到 pos+n 之前时提前返回）。

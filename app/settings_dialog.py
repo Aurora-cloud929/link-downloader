@@ -168,6 +168,8 @@ class SettingsPanel(ui.Overlay):
         self.refresh_account()
         self.refresh_avatar()
         self.refresh_pan_accounts()
+        self.refresh_tg_account()
+        self.win.tg_refresh_status()
         self.refresh_pan_settings()
         self.refresh_sites()
         self._refresh_cookie_hint()
@@ -521,7 +523,7 @@ class SettingsPanel(ui.Overlay):
                 self.win.setting_changed('proxy')
         proxy.editingFinished.connect(set_proxy)
         proxy.setToolTip('例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080')
-        self._row(lay, '代理', '网盘下载重启软件后生效', proxy, tip=False)
+        self._row(lay, '代理', '网盘下载重启软件后生效，Telegram 马上生效', proxy, tip=False)
         self._section(lay, '网站登录')
         # 每个网站一行（登录过的其它网站也列在这里）：内容会变，放在单独的容器里，refresh_sites() 重画
         wrap = _clear()
@@ -551,6 +553,10 @@ class SettingsPanel(ui.Overlay):
             box.setSpacing(6)
             self.pan_rows[prov] = (self._row(lay, pan.PROVIDERS[prov], '', box), box)
         self._row(lay, 'Mega', 'Mega 的分享链接不需要登录就能下载')
+        self._section(lay, 'Telegram 账号')
+        self.tg_box = QHBoxLayout()
+        self.tg_box.setSpacing(6)
+        self.tg_desc = self._row(lay, 'Telegram', '', self.tg_box)
         self._section(lay, '高级：其它登录方式')
         self.cookie_hint = self._row(lay, 'cookies 文件夹', '', _btn('打开文件夹', self._open_cookie_dir))
         mode = self._combo('cookie_mode', COOKIE_MODES.items(), 220)
@@ -694,6 +700,33 @@ class SettingsPanel(ui.Overlay):
                     box.addWidget(_btn('扫码登录', lambda p=prov: self._pan_login(p), 'primary'))
                 desc.show()
         eng.call('accounts', None, done)
+
+    def refresh_tg_account(self):
+        """Telegram 账号一行：登录状态 + 登录 / 我的频道 / 退出登录。"""
+        box, desc = self.tg_box, self.tg_desc
+        while box.count():
+            w = box.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        if not self.win.pan.alive:
+            desc.setText(self.win.pan.error or '解析组件正在启动…')
+            desc.show()
+            return
+        st = getattr(self.win, 'tg_status', None) or {}
+        if st.get('loggedIn'):
+            u = st.get('user') or {}
+            bits = [u.get('name') or '已登录', '@' + u['username'] if u.get('username') else '', u.get('phone') or '',
+                    'Premium 会员' if u.get('premium') else '']
+            desc.set_tip('用来读取频道 / 群组（包括你加入的私有频道）和下载里面的视频、音频')
+            desc.set_status('已登录：' + ' · '.join(b for b in bits if b))
+            box.addWidget(_btn('我加入的频道…', self.win.tg_pick_channel))
+            box.addWidget(_btn('退出登录', self.win.tg_logout, 'danger'))
+        else:
+            desc.set_tip('解析 Telegram 频道、群组里的视频和音频要先登录（公开频道也要）。可以扫码，也可以用手机号 + 验证码')
+            desc.set_status('未登录。登录信息加密保存在本机（只有当前 Windows 用户能解开）' +
+                            ('' if st.get('hasApi', True) else '；这个版本需要先填 API 凭据（登录窗口里有说明）'))
+            box.addWidget(_btn('登录', lambda: self.win.tg_login(), 'primary'))
+        desc.show()
 
     def _pan_login(self, provider):
         if self.win.pan_login(provider):

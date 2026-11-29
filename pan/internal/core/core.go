@@ -24,6 +24,7 @@ import (
 	"pandl/internal/provider/mega"
 	"pandl/internal/provider/pan123"
 	"pandl/internal/provider/quark"
+	"pandl/internal/provider/telegram"
 	"pandl/internal/queue"
 	"pandl/internal/share"
 )
@@ -71,6 +72,7 @@ type Options struct {
 	Defaults    config.Settings
 	Events      queue.EventSink
 	Protector   account.Protector // 账号加密方式，nil 表示用本平台默认（Windows 为 DPAPI）
+	AppVersion  string            // 软件版本（Telegram 登录时显示在它的「设备」列表里）
 }
 
 // Core 是软件核心。所有方法都可以并发调用。
@@ -81,6 +83,8 @@ type Core struct {
 	accounts    *account.Store
 	loginers    map[string]account.Loginer
 	providers   map[string]share.Provider
+	// Telegram 是 Telegram 频道 / 群组的解析和登录（下载走同一个队列）。
+	Telegram *telegram.Manager
 
 	dataDir string
 	events  queue.EventSink
@@ -149,6 +153,12 @@ func New(opts Options) (*Core, error) {
 	q.Register(share.Pan123, pan123.NewResolver(api, accounts))
 	q.Register(share.Baidu, baidu.NewResolver(api, accounts))
 	q.Register(share.Quark, quark.NewResolver(api, accounts))
+	tgm, err := telegram.New(telegram.Options{DataDir: opts.DataDir, Protector: opts.Protector, AppVersion: opts.AppVersion})
+	if err != nil {
+		return nil, err
+	}
+	c.Telegram = tgm
+	q.Register(telegram.ProviderID, telegram.NewResolver(tgm))
 	return c, nil
 }
 
@@ -163,6 +173,7 @@ func (c *Core) Close() {
 	c.stopOnce.Do(func() { close(c.stop) })
 	c.captchas.close()
 	c.Queue.Close()
+	c.Telegram.Close()
 }
 
 // Detect 从文字里识别链接。
@@ -324,6 +335,30 @@ func (c *Core) AddShareTasks(ctx context.Context, sid string, entries []share.En
 	for i, err := range errs {
 		if err != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("%s：%v", names[i], err))
+		}
+	}
+	return res, nil
+}
+
+// AddTelegramTasks 把 Telegram 频道里选中的文件（扫描结果里的 ID）加入下载队列，保存到 saveDir。
+func (c *Core) AddTelegramTasks(sid string, ids []string, saveDir string) (AddResult, error) {
+	res := AddResult{Added: []queue.TaskView{}, Errors: []string{}}
+	if strings.TrimSpace(saveDir) == "" {
+		saveDir = c.Queue.Settings().DownloadDir
+	}
+	if len(ids) > maxFilesPerAdd {
+		return res, fmt.Errorf("一次最多添加 %d 个文件", maxFilesPerAdd)
+	}
+	reqs, errs, err := c.Telegram.TaskRequests(sid, ids, saveDir)
+	if err != nil {
+		return res, err
+	}
+	res.Errors = append(res.Errors, errs...)
+	added, addErrs := c.Queue.AddBatch(reqs)
+	res.Added = append(res.Added, added...)
+	for i, err := range addErrs {
+		if err != nil {
+			res.Errors = append(res.Errors, fmt.Sprintf("%s：%v", reqs[i].Name, err))
 		}
 	}
 	return res, nil

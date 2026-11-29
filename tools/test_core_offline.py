@@ -651,5 +651,50 @@ class AndroidMultiVideoTest(unittest.TestCase):
             b._core, b._video_result = saved
 
 
+class TelegramRoutingTest(unittest.TestCase):
+    """Telegram 链接交给 Telegram 部分（不交给视频解析）；文件夹名、卡片的键。"""
+
+    def test_tg_urls(self):
+        from app import tg as tg_ui
+        for u in ('https://t.me/zsygr222', 'https://t.me/zsygr222/3894', 't.me/s/durov/1', 'https://telegram.me/x_y',
+                  'https://t.me/+AbCdEfGhIjKl', 'https://t.me/joinchat/AbCdEfGhIjKl', 'https://t.me/c/123/45'):
+            self.assertTrue(tg_ui.is_tg_url(u), u)
+        for u in ('https://t.me/addstickers/abc', 'https://t.me/share/url?url=x', 'https://www.youtube.com/watch?v=1',
+                  'https://example.com/t.me/x'):
+            self.assertFalse(tg_ui.is_tg_url(u), u)
+        self.assertTrue(tg_ui.has_tg_link('这是频道：https://t.me/zsygr222（51w订阅者）'))
+        self.assertFalse(tg_ui.has_tg_link('https://b23.tv/abc'))
+        # 粘贴的整段文字里，Telegram 链接不能被当成视频链接去解析
+        urls = [u for u in core.extract_urls('看 https://t.me/zsygr222/3894 和 https://b23.tv/abc') if not tg_ui.is_tg_url(u)]
+        self.assertEqual(urls, ['https://b23.tv/abc'])
+
+    def test_keys_and_dir_names(self):
+        from app import tg as tg_ui
+        self.assertEqual(tg_ui.link_key({'username': 'ZsyGR222'}), 'u:zsygr222/0')
+        self.assertEqual(tg_ui.link_key({'username': 'a', 'post': 5}), 'u:a/5')
+        self.assertEqual(tg_ui.link_key({'channel': 42}), 'c:42/0')
+        self.assertEqual(tg_ui.safe_dir_name('a/b:c*?.'), 'a b c')
+        self.assertEqual(tg_ui.safe_dir_name('CON'), '_CON')
+        self.assertEqual(tg_ui.safe_dir_name(''), 'Telegram 频道')
+        self.assertEqual(len(tg_ui.safe_dir_name('长' * 100)), 60)
+
+    def test_history_has_telegram_section(self):
+        from app import history
+        h = history.History(os.path.join(_TMP, 'tg-history.db'))
+        names = {s['name'] for s in h.sections() if s.get('builtin')}
+        self.assertIn('Telegram', names)
+        h.add_parse(history.PAN, 'tg:123', '某频道', 'Telegram', '', 'https://t.me/x', '视频 3', 3, 0)
+        sec = next(s for s in h.sections() if s.get('platform') == 'telegram')
+        self.assertTrue(any(r['pkey'] == 'tg:123' for r in h.parses(section=sec['id'])))
+        # 从 2.5.x（数据库版本 4，没有 Telegram 分区）升级：打开时补上
+        h.conn.execute("DELETE FROM sections WHERE platform='telegram'")
+        h.conn.execute('PRAGMA user_version=4')
+        h.conn.commit()
+        h.conn.close()
+        h = history.History(os.path.join(_TMP, 'tg-history.db'))
+        self.assertTrue(any(s.get('platform') == 'telegram' for s in h.sections()))
+        h.conn.close()
+
+
 if __name__ == '__main__':
     unittest.main()

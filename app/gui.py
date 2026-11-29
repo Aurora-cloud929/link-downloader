@@ -41,6 +41,7 @@ from .settings_dialog import SettingsPanel
 from .theme import c
 from .titlebar import CAPTION_W, TITLE_H, Frameless
 from .sniff_ui import SniffMixin
+from .tg_ui import TgMixin, is_tg_url
 from .ui import (
     Card, Chip, Combo, Composer, HLine, IconButton, NavItem, PlatformTag, ProgressLine, SelectButton, Spark, sync_layout,
 )
@@ -694,7 +695,7 @@ class _SideGrip(QWidget):
             self.win.set_side_width(self.win.SIDE_W, save=True)
 
 
-class MainWindow(CloudMixin, PanMixin, SniffMixin, QMainWindow):
+class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
     def __init__(self, instance=None):
         super().__init__()
         self.instance = instance         # 「只能开一个」的锁：重启软件时要先放开
@@ -764,6 +765,7 @@ class MainWindow(CloudMixin, PanMixin, SniffMixin, QMainWindow):
         self.setWindowTitle(APP_NAME)          # 只显示在任务栏；窗口顶部没有系统标题栏（见 titlebar.py）
         self.setMinimumSize(980, 640)
         self._pan_init()
+        self._tg_init()
         self._cloud_init()
         self._sniff_init()
         self._parse_timer = QTimer(self, singleShot=True, interval=400)     # 一次解析很多链接时合并刷新
@@ -1064,7 +1066,7 @@ class MainWindow(CloudMixin, PanMixin, SniffMixin, QMainWindow):
     def _new_parse(self):
         """像 Claude 的「新建」：回到首页（问候语 + 居中输入框）。
         之前的解析结果先留着（首页有「回到刚才的解析结果」），在首页解析新链接时才清掉；下载不受影响。"""
-        if (self.rows or self.pan_cards or self.sniff_card is not None) and not self.fresh:
+        if (self.rows or self.pan_cards or self.tg_cards or self.sniff_card is not None) and not self.fresh:
             self.fresh = True
             self._update_parse_mode()
         self._go('parse')
@@ -1620,7 +1622,7 @@ class MainWindow(CloudMixin, PanMixin, SniffMixin, QMainWindow):
         bv.setSpacing(4)
         self.clip_bar = self._build_clip_bar()
         bv.addWidget(self.clip_bar)
-        self.composer = Composer('粘贴视频或网盘分享链接…')
+        self.composer = Composer('粘贴视频、网盘或 Telegram 链接…')
         self.composer.submitted.connect(self._parse_input)
         self.composer.plus.setToolTip('粘贴、从文件导入链接…')
         self.composer.plus.clicked.connect(self._plus_menu)
@@ -1681,7 +1683,7 @@ class MainWindow(CloudMixin, PanMixin, SniffMixin, QMainWindow):
         return wrap
 
     def _update_parse_mode(self):
-        n = len(self.rows) + len(self.pan_cards) + (1 if self.sniff_card is not None else 0)
+        n = len(self.rows) + len(self.pan_cards) + len(self.tg_cards) + (1 if self.sniff_card is not None else 0)
         if not n:
             self.fresh = False
         has = bool(n) and not self.fresh       # 有结果、且没点「解析新链接」时显示结果列表
@@ -1773,6 +1775,7 @@ class MainWindow(CloudMixin, PanMixin, SniffMixin, QMainWindow):
         m.addAction(icons.icon('clipboard', c('text2')), '粘贴剪贴板里的链接并解析', self._paste_and_parse)
         m.addAction(icons.icon('file_text', c('text2')), '从文本文件导入链接…', self._import_links)
         m.addAction(icons.icon('globe', c('text2')), '从网页里找视频…', lambda: self.sniff_prompt())
+        m.addAction(icons.icon('brand_telegram', c('text2')), '我加入的 Telegram 频道和群组…', self.tg_pick_channel)
         m.addSeparator()
         m.addAction(icons.icon('settings', c('text2')), '下载选项…', lambda: self._open_settings('download'))
         m.addAction(icons.icon('user', c('text2')), '网盘账号…', lambda: self._open_settings('network'))
@@ -1810,7 +1813,7 @@ class MainWindow(CloudMixin, PanMixin, SniffMixin, QMainWindow):
         self.task_list = QVBoxLayout(col)
         self.task_list.setContentsMargins(0, 4, 0, 24)
         self.task_list.setSpacing(10)
-        self.tasks_empty = self._empty_state('还没有下载任务', '在「解析新链接」里粘贴视频或网盘分享链接')
+        self.tasks_empty = self._empty_state('还没有下载任务', '在「解析新链接」里粘贴视频、网盘或 Telegram 链接')
         self.task_list.addWidget(self.tasks_empty)
         self.task_list.addStretch(1)
         lane = ui.SCROLL_LANE           # 和上面的标题左右对齐（见解析结果页的说明）
@@ -1968,13 +1971,14 @@ class MainWindow(CloudMixin, PanMixin, SniffMixin, QMainWindow):
 
     # ------------------------------------------------------------ 解析
     def _submit_text(self, text):
-        """一段文字里的链接：网盘分享交给网盘引擎，其余的交给视频解析。
+        """一段文字里的链接：网盘分享交给网盘引擎，Telegram 频道交给 Telegram 部分（同一个引擎），其余的交给视频解析。
         返回 (新加入的个数, 识别到的个数)；一个链接都没有时返回 None。"""
         shares = self.pan.detect(text) if pan.has_pan_link(text) else []
-        urls = [u for u in core.extract_urls(text) if not pan.is_pan_url(u)]
-        if not urls and not shares:
-            if pan.has_pan_link(text) and not self.pan.alive:
-                self.notify(f'没法解析网盘链接：{self.pan.error or "网盘解析组件还没启动好，请稍后再试"}', 'error')
+        tg_links = self.tg_detect(text)
+        urls = [u for u in core.extract_urls(text) if not pan.is_pan_url(u) and not is_tg_url(u)]
+        if not urls and not shares and not tg_links:
+            if (pan.has_pan_link(text) or any(is_tg_url(u) for u in core.extract_urls(text))) and not self.pan.alive:
+                self.notify(f'没法解析这个链接：{self.pan.error or "解析组件还没启动好，请稍后再试"}', 'error')
                 return 0, 0
             return None
         if self.fresh:
@@ -1983,10 +1987,11 @@ class MainWindow(CloudMixin, PanMixin, SniffMixin, QMainWindow):
             self.fresh = False
         added = self._submit_urls(urls) if urls else 0
         n_pan = self._pan_submit_links(shares) if shares else 0
+        n_pan += self._tg_submit_links(tg_links) if tg_links else 0
         if n_pan:
             self._go('parse')
             QTimer.singleShot(0, lambda: self.res_scroll.verticalScrollBar().setValue(0))
-        return added + n_pan, len(urls) + len(shares)
+        return added + n_pan, len(urls) + len(shares) + len(tg_links)
 
     def _notify_submitted(self, res):
         added, total = res
@@ -2440,6 +2445,7 @@ class MainWindow(CloudMixin, PanMixin, SniffMixin, QMainWindow):
             self._remove_result(token)
         self._render_queue.clear()
         self._pan_clear_cards()
+        self._tg_clear_cards()
         self.sniff_remove(update=False)
         # 不再显示的封面缩略图马上释放（下载页里的任务还在用的留着）
         self.thumbs.release(tv.cover_url for tv in self.task_views.values() if shiboken6.isValid(tv))
@@ -2455,7 +2461,9 @@ class MainWindow(CloudMixin, PanMixin, SniffMixin, QMainWindow):
         ok = sum(1 for r in self.rows.values() if r.state == 'ok')
         busy = sum(1 for r in self.rows.values() if r.state == 'parsing')
         busy += sum(1 for card in self.pan_cards.values() if shiboken6.isValid(card) and card.state == 'opening')
-        bits = [f'{ok} / {total} 个视频' if total else '', f'{len(self.pan_cards)} 个网盘分享' if self.pan_cards else '']
+        busy += sum(1 for card in self.tg_cards.values() if shiboken6.isValid(card) and card.state == 'opening')
+        bits = [f'{ok} / {total} 个视频' if total else '', f'{len(self.pan_cards)} 个网盘分享' if self.pan_cards else '',
+                f'{len(self.tg_cards)} 个 Telegram 频道' if self.tg_cards else '']
         if self.sniff_card is not None:
             bits.append('网页嗅探')
         txt = ' · '.join(b for b in bits if b)
@@ -2643,6 +2651,12 @@ class MainWindow(CloudMixin, PanMixin, SniffMixin, QMainWindow):
         # 网盘分享：还没下载过、不需要先登录的，按卡片里勾选的文件下载
         for card in list(self.pan_cards.values()):
             if shiboken6.isValid(card) and card.state == 'list' and card.tree is not None and not card.adding                     and not (card.result or {}).get('downloadNote') and card.lines.count() == 0 and card.tree.picked():
+                card.download()
+                n += 1
+        # Telegram 频道：按卡片里勾选的文件下载（已经点过下载的不重复）
+        for card in list(self.tg_cards.values()):
+            if shiboken6.isValid(card) and card.state == 'list' and not card.adding and card.lines.count() == 0 \
+                    and card.picked():
                 card.download()
                 n += 1
         if n:
@@ -3461,6 +3475,7 @@ class MainWindow(CloudMixin, PanMixin, SniffMixin, QMainWindow):
             self._refresh_sidebar()
         elif key == 'proxy':
             self._pan_apply_proxy()
+            self.tg_apply_proxy()
         elif key == 'avatar':
             self._update_account()
             if self.settings_panel is not None:

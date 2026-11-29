@@ -29,7 +29,8 @@ from .widgets import ElidedLabel
 
 log = logging.getLogger(__name__)
 
-LOGOS = {'baidu': 'brand_baidupan', 'quark': 'brand_quark', 'pan123': 'brand_123pan', 'mega': 'brand_mega'}
+LOGOS = {'baidu': 'brand_baidupan', 'quark': 'brand_quark', 'pan123': 'brand_123pan', 'mega': 'brand_mega',
+         'telegram': 'brand_telegram'}
 
 _EXT_ICONS = {}
 for _icon, _exts in (('film', 'mp4 mkv avi mov wmv flv webm m4v ts rmvb rm mpg mpeg 3gp'),
@@ -1232,10 +1233,11 @@ class PanMixin:
                 b.state = 'done'
                 if self.history and b.id > 0:
                     self.history.update_batch(b.id, state='done')
-                self.notify(f'网盘下载完成：{b.title}', 'ok')
+                what = 'Telegram' if b.provider == 'telegram' else '网盘'
+                self.notify(f'{what}下载完成：{b.title}', 'ok')
                 self.cloud_batch_finished(b)
                 if self.settings.notify_done and not self.isActiveWindow():
-                    self._tray_message('网盘下载完成', f'{b.title}（{st["total"]} 个文件）')
+                    self._tray_message(f'{what}下载完成', f'{b.title}（{st["total"]} 个文件）')
                 if self.settings.notify_sound:
                     try:
                         import winsound
