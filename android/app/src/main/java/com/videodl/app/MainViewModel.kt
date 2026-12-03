@@ -66,6 +66,7 @@ class VideoItem(val id: Long, val url: String) {
     var danmaku by mutableStateOf(false)           // B站 视频有弹幕（可以生成弹幕版）
     var commentCount by mutableStateOf(0)          // B站显示的评论数（可以抓取评论区）
     var outdated by mutableStateOf(false)          // 解析失败，报错像是解析内核过期了
+    var latestError = ""                           // 查到已经是最新内核时换上的报错（不再叫人去更新内核）
     var key = ""
     var fromCollection = false
     var autoRes: Int? = null          // 从选集加入且勾了「自动下载」：解析完按这个清晰度下载（0 = 最高）
@@ -156,6 +157,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var coreNew by mutableStateOf("")                          // 解析失败后查到的新内核版本（失败卡片上出现「更新内核后重试」）
         private set
     private var coreCheckedOnFailure = false                   // 解析失败触发的检查：每次启动最多一次
+    private var coreUpToDate = false                           // 那次检查查到内核已经是最新的
     /** 显示功能说明（设置 → 个人与外观）：关掉后解释功能的小字不显示 */
     var showTips by mutableStateOf(true)
         private set
@@ -328,6 +330,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             withContext(Dispatchers.Main) {
                 if (info != null) coreInfo = coreInfoOf(info)
                 if (r.optBoolean("newer") || corePending) coreNew = r.optString("latest")
+                else if (r.optBoolean("uptodate")) {
+                    // 已经是最新的内核：失败卡片别再说「更新解析内核后才能解析」
+                    coreUpToDate = true
+                    items.filter { it.state == "error" && it.outdated && it.latestError.isNotEmpty() }
+                        .forEach { it.error = it.latestError }
+                }
             }
         }
     }
@@ -921,8 +929,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         if (r.has("error")) {
-            item.error = r.getString("error")
             item.outdated = r.optBoolean("outdated")
+            item.latestError = r.optString("latest_error")
+            item.error = if (coreUpToDate && coreNew.isEmpty() && item.latestError.isNotEmpty()) item.latestError
+                         else r.getString("error")
             item.state = "error"
             if (item.outdated) checkCoreOnFailure()
             return

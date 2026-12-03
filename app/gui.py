@@ -203,6 +203,7 @@ class Bridge(QObject):
     collection_loaded = Signal(int, object, str)
     core_update = Signal(str, str)       # 有新内核（还没下载）：(新版本, 当前版本)
     core_ready = Signal(str)             # 新内核已经下载好，重启后生效
+    core_latest = Signal()               # 查过了，内核已经是最新版本
     core_retry = Signal(str)             # 「更新内核后重试」下载完成（参数是错误信息，空 = 成功）
     parse_status = Signal(int, str)      # 解析前的准备工作（如下载 YouTube 组件）显示在卡片上
     ui_call = Signal(object)             # 后台线程干完活，把一个函数交回界面线程执行
@@ -376,10 +377,15 @@ class TaskView(Card):
             self._icon.setPixmap(icons.pixmap('download', c('text3'), 15))
         state = PROGRESS_STATE.get(s, 'running')
         role = {'done': 'ok', 'failed': 'err', 'paused': 'text4', 'merging': 'info'}.get(state, 'brand')
-        self.bar.set_state(task.progress, role, indeterminate=(s == core.MERGING))
+        # 片段由 ffmpeg 一次剪下来，中途没有进度可报（下完才知道多大）：进度条来回走，不显示一直不动的 0%
+        clip_wait = s == core.RUNNING and bool(task.section) and not task.downloaded
+        self.bar.set_state(task.progress, role, indeterminate=(s == core.MERGING or clip_wait))
 
         parts = []
-        if task.total:
+        if clip_wait:
+            if task.total:
+                parts.append(f'预计约 {core.fmt_size(task.total)}')
+        elif task.total:
             parts.append(f'{core.fmt_size(task.downloaded) if task.downloaded else "0 MB"} / {core.fmt_size(task.total)}'
                          if s in (core.RUNNING, core.PAUSED) and task.downloaded < task.total
                          else core.fmt_size(task.total))
@@ -403,7 +409,9 @@ class TaskView(Card):
             self.detail.set_full_text(detail, task.error_raw or None)
 
         status = core.STATUS_TEXT.get(s, s)
-        if s == core.RUNNING:
+        if clip_wait:
+            status = '正在下载片段…'
+        elif s == core.RUNNING:
             status = f'{task.progress * 100:.0f}%' + (f' · {task.stage}' if task.stage else '')
         elif s == core.MERGING and task.stage:
             status = f'{task.stage}…'
@@ -701,6 +709,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.instance = instance         # 「只能开一个」的锁：重启软件时要先放开
         self._core_new = ''              # 查到的新内核版本
         self._core_pending = False       # 新内核已经下载好，等重启
+        self._core_latest = False        # 查过了，内核已经是最新的（这时报错像内核过期，也没有新内核可换）
         self._core_checked_on_failure = False
         self._core_updating = False
         self._restart_pending = False
@@ -756,6 +765,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.bridge.collection_loaded.connect(self._on_collection_loaded)
         self.bridge.core_update.connect(self._on_core_update)
         self.bridge.core_ready.connect(self._on_core_ready)
+        self.bridge.core_latest.connect(self._on_core_latest)
         self.bridge.core_retry.connect(self._on_core_retry)
         self.bridge.parse_status.connect(self._on_parse_status)
         self.bridge.ui_call.connect(lambda fn: fn())
@@ -2363,8 +2373,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                 icon = QLabel()
                 icon.setPixmap(icons.pixmap('alert', c('err'), 15))
                 status.addWidget(icon)
-                err = ElidedLabel(row.error, 'metaError')
-                err.set_full_text(row.error, row.error_raw or row.error)
+                text = row.error
+                if row.outdated and text == core.OUTDATED_TEXT and self._core_latest and not self._core_new:
+                    text = core.OUTDATED_LATEST_TEXT
+                err = ElidedLabel(text, 'metaError')
+                err.set_full_text(text, row.error_raw or text)
                 status.addWidget(err, 1)
                 col.addLayout(status)
                 col.addStretch(1)
@@ -3138,11 +3151,15 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                     if updated:
                         self.bridge.log.emit('info', f'解析内核新版本 {new} 已下载（当前 {cur}），重启软件后生效')
                         self.bridge.core_ready.emit(new)
+                    else:
+                        self.bridge.core_latest.emit()
                 else:
                     new, _ = core_update.latest_version(channel=channel)
                     if cur != '未知' and core_update._norm(new) > core_update._norm(cur):
                         self.bridge.log.emit('info', f'解析内核有新版本 {new}（当前 {cur}）')
                         self.bridge.core_update.emit(new, cur)
+                    elif cur != '未知':
+                        self.bridge.core_latest.emit()
             except core_update.NeedsNewApp as e:
                 self.bridge.log.emit('warning', str(e))
             except Exception as e:  # noqa: BLE001 - 检查失败不打扰，只记日志
@@ -3157,19 +3174,25 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
 
     def _on_core_update(self, new, cur):
         """有新内核，还没下载（源码版 / 关掉了自动更新）。"""
-        self._core_new = new
+        self._core_new, self._core_latest = new, False
         if not self._rerender_outdated():
             self.notify(f'解析内核有新版本 {new}（当前 {cur}），可在 设置 → 解析内核 里一键更新')
 
     def _on_core_ready(self, new):
         """新内核已经在后台下载好。"""
-        self._core_new, self._core_pending = new, True
+        self._core_new, self._core_pending, self._core_latest = new, True, False
         retry = bool(self._rerender_outdated())
         self.notice.show_notice(f'解析内核已更新到 {new}，重启后生效', '立即重启',
                                 lambda: self._update_core_and_retry() if retry else self._restart())
         self._place_toast()
         if self.settings_panel is not None:
             self.settings_panel.core_downloaded(new)
+
+    def _on_core_latest(self):
+        """查过了，内核已经是最新的：报错像内核过期的失败卡片改口「最新的内核也还解析不了」，不再叫人去更新"""
+        if not self._core_latest:
+            self._core_latest = True
+            self._rerender_outdated()
 
     def _rerender_outdated(self):
         """报错像是内核过期的失败卡片：重画一下，换上「更新内核后重试」按钮。返回有几张。"""
@@ -3816,12 +3839,19 @@ def setup_app(argv):
     return app
 
 
+# 任务栏分组、系统通知都认这个 ID；沿用旧名字（改了的话已经固定到任务栏的图标就认不出了）。
+# 通知最上面那行的软件名和小图标，Windows 是去开始菜单里找带这个 ID 的快捷方式（安装包建的快捷方式带上了，
+# 见 installer.iss）；找不到就直接显示 ID 原文「VideoDownloader.App」（绿色版、源码运行）。
+# 注册表 HKCU\Software\Classes\AppUserModelId\<ID> 里登记名字对托盘通知不起作用（实测过）
+APP_ID = 'VideoDownloader.App'
+
+
 def run(instance=None):
     _setup_logging()
     if sys.platform == 'win32':
         try:
             import ctypes
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('VideoDownloader.App')
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
         except Exception:  # noqa: BLE001
             pass
     app = setup_app(sys.argv)

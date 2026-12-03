@@ -157,7 +157,8 @@ class TgList(QTreeWidget):
 
     CHUNK = 150
 
-    def reset(self):
+    def reset_rows(self):
+        # 不能叫 reset()：那是 Qt 的虚函数，clear() 重置模型时 Qt 会回头调用它，自己调自己没完没了（还跳过了 Qt 本来的 reset）
         self.clear()
         self.rows, self._pending, self._last = {}, [], None
 
@@ -696,7 +697,7 @@ class TgCard(Card):
         for k, b in self.tab_btns.items():
             b.setChecked(k == kind)
         if self.list is not None:
-            self.list.reset()
+            self.list.reset_rows()
             self.list.add_items(self.items.get(kind, []))
         self._update_scan_row()
         self._update_empty()

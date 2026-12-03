@@ -76,6 +76,12 @@ def _template(url):
     return (u.hostname or '') + re.sub(r'\d+', '#', u.path)
 
 
+def _addr(url):
+    """不看问号后面的参数：主列表里写的子列表地址常常没有签名，播放器真正请求时会带上 token 之类的参数"""
+    u = urlparse(url)
+    return f'{u.hostname}{u.path}'
+
+
 def parse_m3u8(text, base):
     """→ {'master': bool, 'variants': [(高度, 绝对地址)], 'duration': 秒, 'live': bool, 'protected': bool}"""
     out = {'master': False, 'variants': [], 'duration': 0.0, 'live': False, 'protected': bool(_DRM_KEY.search(text))}
@@ -149,7 +155,7 @@ class Sniffer:
         self._by_key = {}
         self._reqs = {}             # (会话, 请求编号) -> {'url', 'headers', 'doc'}
         self._pending = {}          # (会话, 请求编号) -> 等着读内容的播放列表资源
-        self._variant_of = {}       # 子播放列表地址 -> 主列表资源
+        self._variant_of = {}       # 子播放列表地址（_addr，不带参数）-> 主列表资源
         self._templates = {}        # 分片模板 -> 出现次数
         self._segments = set()      # 已认定是分片的模板
         self._root = {}             # 会话 -> 它所属的页面会话
@@ -347,7 +353,7 @@ class Sniffer:
                            small=kind == 'file' and 0 < size < SMALL, ts=time.time(),
                            protected=self.drm and kind != 'file')
             if kind in ('hls', 'dash'):
-                master = self._variant_of.get(url)
+                master = self._variant_of.get(_addr(url))
                 if master is not None:
                     self._pending[rid] = (res, master)      # 主列表下面的子列表：只用来补时长，不单独列
                     return
@@ -377,18 +383,26 @@ class Sniffer:
         with self._lock:
             if res.kind == 'hls':
                 info = parse_m3u8(data, res.url)
+                # 子列表的内容可能比主列表的后到：响应到达时还不知道它属于哪个主列表（被单独列出来了），
+                # 等主列表读完已经把它收了回去。所以在这里（锁里）再按地址查一次，时长才会写到主列表那一行上
+                if master is None:
+                    master = self._variant_of.get(_addr(res.url))
+                    if master is res:
+                        master = None
                 target = master or res
                 if info['protected']:
                     target.protected = True
                 if info['master']:
                     res.heights = sorted({h for h, _u in info['variants'] if h}, reverse=True)
                     for _h, u in info['variants']:
-                        self._variant_of[u] = res
+                        self._variant_of[_addr(u)] = res
                         # 子列表比主列表的内容先到的话，已经被单独列出来了：收回去
-                        dup = self._by_key.pop(f'hls:{urlparse(u).hostname}{urlparse(u).path}', None)
+                        dup = self._by_key.pop(f'hls:{_addr(u)}', None)
                         if dup is not None and dup is not res:
                             self.resources = [r for r in self.resources if r is not dup]
                             target.duration = target.duration or dup.duration
+                            target.live = target.live or dup.live
+                            target.protected = target.protected or dup.protected
                 else:
                     if not target.duration:
                         target.duration, target.live = info['duration'], info['live']

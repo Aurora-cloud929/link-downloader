@@ -14,7 +14,7 @@ from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QPushButton, QSystemTrayIcon, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QPushButton, QSizePolicy, QSystemTrayIcon, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from . import icons, theme, ui
@@ -153,6 +153,8 @@ class PanTree(QTreeWidget):
     selection_changed = Signal()
 
     ENTRY, LOADED, LOADING = Qt.UserRole, Qt.UserRole + 1, Qt.UserRole + 2
+    # 大文件夹读到一半（先显示了第一页）时，还没读出来的那些算不算勾选：最后一次这个文件夹整个勾上 / 取消时的状态
+    REST = Qt.UserRole + 3
 
     def __init__(self, card):
         super().__init__()
@@ -171,9 +173,18 @@ class PanTree(QTreeWidget):
         hd.setSectionResizeMode(0, QHeaderView.Stretch)
         hd.setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.itemExpanded.connect(self._expand)
-        self.itemChanged.connect(lambda *_: self.selection_changed.emit())
+        self.itemChanged.connect(self._on_changed)
         self._loading = {}          # 正在读取的文件夹 ID → 那一行
         card.engine.list_progress.connect(self._on_list_progress)
+
+    def _on_changed(self, item, col):
+        if col == 0 and item.data(0, self.LOADING):
+            st = item.checkState(0)
+            if st != Qt.PartiallyChecked and item.data(0, self.REST) != st:
+                self.blockSignals(True)
+                item.setData(0, self.REST, st)
+                self.blockSignals(False)
+        self.selection_changed.emit()
 
     def add_entries(self, parent, entries, state=Qt.Checked):
         self.blockSignals(True)
@@ -210,31 +221,62 @@ class PanTree(QTreeWidget):
             if not shiboken6.isValid(self) or not shiboken6.isValid(it):
                 return
             self._loading.pop(e['id'], None)
+            rest = it.data(0, self.REST)
+            if rest is None:
+                rest = Qt.Checked if it.checkState(0) == Qt.Checked else Qt.Unchecked
+            self.blockSignals(True)
             it.setData(0, self.LOADING, False)
             it.setText(1, '')
+            self.blockSignals(False)
             if err:
+                # 先显示出来的第一页也拿掉：文件夹回到没读过的样子，下次点开重新读
+                self.blockSignals(True)
+                it.takeChildren()
+                it.setCheckState(0, rest)
+                it.setData(0, self.REST, None)
+                self.blockSignals(False)
                 it.setExpanded(False)
+                self.fit_height()
+                self.selection_changed.emit()
                 self.card.win.notify(f'读取文件夹失败：{err}', 'error')
                 return
             it.setData(0, self.LOADED, True)
-            state = it.checkState(0)
-            if res:
-                self.add_entries(it, res, Qt.Checked if state == Qt.Checked else Qt.Unchecked)
-            else:
+            # 大文件夹先显示了第一页（见 _on_list_progress）：那些行原样留着（勾选、展开都不变），后面的接上
+            have = {(it.child(i).data(0, self.ENTRY) or {}).get('id') for i in range(it.childCount())}
+            more = [x for x in res or [] if x.get('id') not in have]
+            if more:
+                self.add_entries(it, more, rest)
+            elif not it.childCount():
                 it.setChildIndicatorPolicy(QTreeWidgetItem.DontShowIndicator)
                 it.setText(1, '空文件夹')
+            else:
+                self.selection_changed.emit()
 
         self.card.engine.call('listDir', {'sessionId': self.card.session, 'dirId': e['id']}, done)
 
     def _on_list_progress(self, d):
-        """大文件夹（几千个文件）要分很多页读：在文件夹那一行显示读到了多少"""
+        """大文件夹（几千个文件）要分很多页读：第一页一到就先显示出来（可以先勾选、先点开里面的文件夹），
+        之后在文件夹那一行显示读到了多少"""
         if d.get('sessionId') != self.card.session:
             return
         it = self._loading.get(d.get('dirId'))
         if it is None or not shiboken6.isValid(it) or not it.data(0, self.LOADING):
             return
         n, total = d.get('loaded') or 0, d.get('total') or 0
+        self.blockSignals(True)
         it.setText(1, f'读取中 {n}/{total}' if total else f'读取中 {n} 项')
+        self.blockSignals(False)
+        first = d.get('entries') or []
+        if first and not it.childCount():
+            rest = Qt.Checked if it.checkState(0) == Qt.Checked else Qt.Unchecked
+            self.blockSignals(True)
+            it.setData(0, self.REST, rest)
+            self.blockSignals(False)
+            self.add_entries(it, first, rest)
+
+    def loading_partly_picked(self):
+        """有还没读完、又只勾了里面一部分的文件夹：要等读完才知道勾了哪些"""
+        return any(shiboken6.isValid(it) and it.checkState(0) == Qt.PartiallyChecked for it in self._loading.values())
 
     def picked(self):
         """勾选的条目（文件夹整个勾上时只返回文件夹本身，由引擎展开）。"""
@@ -598,6 +640,9 @@ class PanCard(Card):
         if not picked:
             self.win.notify('还没有勾选要下载的文件', 'error')
             return
+        if self.tree.loading_partly_picked():
+            self.win.notify('文件夹还在读取，读完再点下载（只勾了里面一部分时，要读完才知道勾了哪些）', 'error')
+            return
         self.adding = True
         self.dl_btn.setEnabled(False)
         self.add_label.setText('正在添加…')
@@ -877,6 +922,9 @@ class _FileRow(QWidget):
         else:
             text, role = '等待中', 'text3'
         st = ElidedLabel(text, 'meta')
+        # ElidedLabel 默认不要求宽度（Ignored），和文件名（占满剩余宽度）放在一行时会被挤到只剩「…」：
+        # 状态按文字本身的宽度显示（最宽 300），文件名用剩下的
+        st.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         st.setMaximumWidth(300)
         st.setStyleSheet(f'color: {c(role).name()};')
         st.set_full_text(text, t.get('error') or text)

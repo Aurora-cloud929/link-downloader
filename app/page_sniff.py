@@ -303,11 +303,11 @@ def _probe(session, res, timeout=12):
                                            headers=dict(res.headers, Range='bytes=0-65535'), timeout=timeout, stream=True)
                         if init.status_code < 400:
                             codec, height = _init_info(_read(init, 65536))       # 服务器不理 Range 也只读 64 KB
-                        else:
-                            init.close()
                             res.codec = res.codec or codec
                             if height and not res.heights:
                                 res.heights = [height]
+                        else:
+                            init.close()
                     except Exception:  # noqa: BLE001
                         pass
         else:

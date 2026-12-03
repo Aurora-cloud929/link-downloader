@@ -79,9 +79,16 @@ def platform_name(info):
 
 # ---------------------------------------------------------------- 错误提示
 
+FORMAT_GONE = '所选清晰度已不可用，请重新解析'
+FILE_LOCKED = '文件被别的程序占用（多半是杀毒软件在检查刚下好的文件，或者播放器开着它）：稍等一下再点重试'
+NO_WRITE_ACCESS = '没有权限写入下载文件夹：换一个下载文件夹试试，或者看看文件是不是被设成了只读'
+
 _ERROR_HINTS = [
     (r'Unsupported URL', '暂不支持这个网站/链接'),
-    (r'Requested format is not available', '所选清晰度已不可用，请重新解析'),
+    (r'Requested format is not available', FORMAT_GONE),
+    # 放在「网络连接失败」前面：yt-dlp 把改名失败包成「Unable to download video: [WinError 32] …」，会被当成网络问题
+    (r'WinError 32|being used by another process|另一个程序正在使用此文件', FILE_LOCKED),
+    (r'\[WinError 5\]|\[Errno 13\]', NO_WRITE_ACCESS),
     (r"not a bot|confirm you.re not a bot",
      'YouTube 暂时拦截了当前网络（多半是代理 / VPN 节点被风控）：换一个节点后重试；'
      '经常出现的话，在 设置 → 网络与登录 里登录 YouTube'),
@@ -151,17 +158,39 @@ def friendly_error(exc):
     return (msg[:120] + '…' if len(msg) > 120 else msg) or '未知错误', raw
 
 
+OUTDATED_TEXT = '网站可能改版了：更新解析内核后才能解析'
+OUTDATED_LATEST_TEXT = '网站可能改版了，最新的解析内核也还解析不了，过几天再试'     # 手机卡片上最多 3 行
+
+
+def parse_message(msg, raw):
+    """解析失败时卡片上的话。解析时还没选清晰度，「所选清晰度已不可用」说不通：解析时报
+    Requested format is not available，多半是内核过期、网站只给了几张预览图。报错像是内核过期、
+    又没有更具体的中文提示（要登录、403、网络…）时，直接说要更新内核。"""
+    if looks_outdated(raw) and (msg == FORMAT_GONE or not re.search(r'[一-鿿]', msg)):
+        return OUTDATED_TEXT
+    return msg
+
+
 # ---------------------------------------------------------------- yt-dlp 参数
 
+_ALREADY_RE = re.compile(r'\[download\] (.+) has already been downloaded')
+
+
 class _Logger:
-    def __init__(self, sink=None, prefix=''):
+    def __init__(self, sink=None, prefix='', stream_ids=()):
         self.sink, self.prefix = sink, prefix
         self.already_downloaded = False
         self.locked_formats = ''
+        # 分开下载再合并的视频，每一路先存成「标题.f编号.mp4」。暂停后继续时，已经下完的那一路 yt-dlp 也会说
+        # 「has already been downloaded」：那不是整个视频本来就有，不能因此显示「已存在」
+        ids = sorted({x for x in stream_ids if x}, key=len, reverse=True)
+        self._stream_re = re.compile(r'\.f(?:%s)\.\w+$' % '|'.join(map(re.escape, ids))) if ids else None
 
     def _emit(self, level, msg):
         if 'has already been downloaded' in msg:
-            self.already_downloaded = True
+            m = _ALREADY_RE.search(msg)
+            if not (m and self._stream_re and self._stream_re.search(m.group(1).strip())):
+                self.already_downloaded = True
         m = re.search(r'Format\(s\) (.+?) are missing; you have to become a premium member', msg)
         if m:
             self.locked_formats = m.group(1)
@@ -251,6 +280,15 @@ def _retry_sleep(n):
     return min(10, 2 ** n)
 
 
+# 下载完把「xxx.part」改成正式文件名、删掉临时文件时，Windows 上常被杀毒软件 / 搜索索引 / 资源管理器生成缩略图
+# 短暂占着（WinError 32）。yt-dlp 默认只是立刻再试 3 次（中间不等），一下就失败了：改成等一会儿再试，一共十秒左右
+_FILE_RETRY_WAIT = (0.3, 0.7, 1.5, 3, 5)
+
+
+def _file_retry_sleep(n):
+    return _FILE_RETRY_WAIT[min(n, len(_FILE_RETRY_WAIT) - 1)]
+
+
 def base_options(settings, logger):
     opts = {
         'quiet': True,
@@ -268,6 +306,9 @@ def base_options(settings, logger):
         'js_runtimes': _js_runtimes(),
         'windowsfilenames': True,
     }
+    if os.name == 'nt':      # 手机上「没有权限」是真的没权限，等也没用
+        opts['file_access_retries'] = len(_FILE_RETRY_WAIT)
+        opts['retry_sleep_functions']['file_access'] = _file_retry_sleep
     ff = ffmpeg_dir()
     if ff:
         opts['ffmpeg_location'] = ff
@@ -828,7 +869,7 @@ class Parser:
                         if site_cookies_fresh(url, self.log, force=True):
                             continue
                     msg = f'{LOGIN_EXPIRED}：请重新登录这个网站（点「重新登录」，或 设置 → 网络与登录）'
-                on_error(url, msg, raw)
+                on_error(url, parse_message(msg, raw), raw)
                 return
         if info.get('_type') == 'playlist':
             entries = [e for e in (info.get('entries') or []) if e]
@@ -937,8 +978,38 @@ class DownloadTask:
     def active(self):
         return self.status in (QUEUED, RUNNING, MERGING)
 
+    def estimated_size(self):
+        """预估大小。清晰度选项里的大小是整个视频的：片段任务按片段占整个视频的比例折算"""
+        size = self.option.size or 0
+        dur = self.video.duration or self.video.info.get('duration') or 0
+        if self.section and dur and size:
+            a, b = self.section
+            size = int(size * max(0.0, min(1.0, (b - a) / dur)))
+        return size
+
 
 _EMBED_EXTS = {'mp4', 'm4a', 'm4v', 'mov', 'mp3', 'mkv', 'mka', 'ogg', 'opus', 'flac'}
+
+# 重新解析后要沿用原来的：这些决定了文件名（标题、作者、ID）和它是哪个视频（下载记录、分区）。
+# 文件名一变，已经下了一半的 .part 就续不上了，只能从头下（比如 YouTube 给同一个视频轮流试几个标题）
+_IDENTITY_KEYS = ('title', 'fulltitle', 'id', 'display_id', 'uploader', 'uploader_id', 'channel', 'channel_id',
+                  'creator', 'extractor', 'extractor_key', 'webpage_url', 'original_url')
+
+
+def _stream_ids(option):
+    return [fid for fid, _ in option.streams or []] + [x for x in re.split(r'[+/]', option.format or '') if x]
+
+
+def _file_size(path):
+    try:
+        return os.path.getsize(path) if path else 0
+    except OSError:
+        return 0
+
+
+def _sniffed(info):
+    """网页嗅探到的资源（见 page_sniff.extra_for）：webpage_url 是网页地址，拿它重新解析没有用"""
+    return str(info.get('id') or '').startswith('sniff_')
 
 
 def _final_ext(task):
@@ -963,6 +1034,8 @@ class DownloadManager:
 
     # 队列控制 ----------------------------------------------------------
     def add(self, task):
+        if not task.downloaded:
+            task.total = task.estimated_size()
         with self._lock:
             self.tasks.append(task)
         self.on_update(task)
@@ -970,6 +1043,8 @@ class DownloadManager:
 
     def restore(self, task):
         """恢复上次未完成的任务（已暂停，不自动开始）。"""
+        if task.section and not task.downloaded:
+            task.total = task.estimated_size()
         with self._lock:
             self.tasks.append(task)
         self.on_update(task)
@@ -1072,17 +1147,31 @@ class DownloadManager:
             opts['final_ext'] = task.option.convert
         return opts
 
+    # 下载地址过期（403 / 404 / expired）就用原网址重新解析、接着下。几十 GB 的 8K 视频要下好几个小时，
+    # YouTube 的地址几个小时就失效，一次下载里会遇到好几回：中间下到了新数据就不算次数；
+    # 一直下不动的话最多连着重新解析 2 次，一个任务总共最多 20 次
+    REPARSE_IDLE, REPARSE_MAX = 2, 20
+    _EXPIRED_RE = re.compile(r'HTTP Error 4(?:03|04|10)|expired|Requested format', re.I)
+    _LOCKED_RE = re.compile(r'WinError 32|being used by another process|另一个程序正在使用此文件', re.I)
+
     def _download(self, task):
         task.stage, task.error, task._stream_progress = '', '', {}
         task.speed, task.eta = 0, None
-        logger = _Logger(self.log, f'[任务{task.id}] ')
+        logger = _Logger(self.log, f'[任务{task.id}] ', _stream_ids(task.option))
         info = task.video.info
         y = yt()
         site_cookies_fresh(info.get('webpage_url') or task.video.url, self.log)
-        for attempt in (1, 2):
+        reparsed = idle = locked = 0
+        mark = -1
+        first_name = ''
+        # 「已存在」只认第一次尝试、而且之前没下过：接着下 / 重试时 yt-dlp 说「已经下载过」的，是这个任务自己
+        # 刚下好的部分（比如 .part 下完了、改名时被占用，重试时 yt-dlp 发现它是完整的）
+        resumed = bool(task.downloaded)
+        while True:
             try:
                 with new_ydl(self._build_opts(task, logger)) as ydl:
                     task._expected_name = ydl.prepare_filename(info)
+                    first_name = first_name or task._expected_name
                     job = copy.deepcopy(info)
                     for host in pick_fast_urls(job, [fid for fid, _ in task.option.streams], ydl):
                         self.log('info', f'[任务{task.id}] 已选用较快的下载节点 {host}')
@@ -1090,9 +1179,9 @@ class DownloadManager:
                 path = (result.get('requested_downloads') or [{}])[0].get('filepath') or result.get('filepath')
                 if path:
                     task.filepath = path
+                self._drop_old_partials(task, first_name)
                 self._download_extras(task, logger)
-                task.progress, task.speed, task.eta, task.stage = 1.0, 0, None, ''
-                task.status = EXISTS if logger.already_downloaded else DONE
+                self._finish(task, logger.already_downloaded and not (resumed or locked or reparsed))
                 return
             except y.DownloadCancelled:
                 break
@@ -1103,21 +1192,39 @@ class DownloadManager:
                 # 只是封面嵌入失败时视频本身已经下好了，不算失败
                 if 'Thumbnail' in str(e) and task.filepath and os.path.exists(task.filepath):
                     self.log('warning', f'[任务{task.id}] 封面嵌入失败（视频已下载）：{e}')
-                    task.progress, task.speed, task.eta, task.stage = 1.0, 0, None, ''
-                    task.status = DONE
+                    self._finish(task)
                     return
-            # 直链过期时用原网址重新解析一次再试
-            if attempt == 1 and isinstance(error, y.DownloadError) and info.get('webpage_url') \
-                    and re.search(r'HTTP Error 40[34]|expired|Requested format', str(error)):
-                self.log('warning', f'[任务{task.id}] 下载地址可能已过期，重新解析后重试')
-                try:
-                    ensure_js_runtime(info['webpage_url'], self.get_settings(), None, self.log)
-                    with new_ydl(base_options(self.get_settings(), logger)) as ydl:
-                        info = y.YoutubeDL.sanitize_info(
-                            ydl.extract_info(info['webpage_url'], download=False), True)
-                    continue
-                except Exception as e:  # noqa: BLE001
-                    error = e
+            text = str(error)
+            # 文件被别的程序短暂占着（杀毒软件在检查刚写完的文件之类）：等一下再试，已经下好的部分不会重下
+            if locked < 2 and self._LOCKED_RE.search(text):
+                locked += 1
+                self.log('warning', f'[任务{task.id}] 文件被别的程序占用，{3 * locked} 秒后重试：{text[:160]}')
+                if self._wait(task, 3 * locked):
+                    break
+                continue
+            if task.downloaded > mark:
+                idle = 0
+            mark = task.downloaded
+            if isinstance(error, y.DownloadError) and self._EXPIRED_RE.search(text) and info.get('webpage_url'):
+                if _sniffed(info):
+                    # 网页里找到的地址：webpage_url 是网页本身，拿它重新解析没有用，要回到网页重新找一次
+                    task.status = FAILED
+                    task.error, task.error_raw = '下载地址可能已经过期：回到网页重新找一次视频（重新嗅探）', text
+                    task.speed, task.eta = 0, None
+                    return
+                if idle < self.REPARSE_IDLE and reparsed < self.REPARSE_MAX:
+                    idle += 1
+                    reparsed += 1
+                    self.log('warning', f'[任务{task.id}] 下载地址可能已过期，重新解析后接着下'
+                                        f'（第 {reparsed} 次）：{text[:160]}')
+                    try:
+                        info = self._reparse(task, info, logger)
+                    except Exception as e:  # noqa: BLE001
+                        error = e
+                    else:
+                        if task._stop:
+                            break
+                        continue
             task.status = FAILED
             task.error, task.error_raw = friendly_error(error)
             task.speed, task.eta = 0, None
@@ -1126,9 +1233,46 @@ class DownloadManager:
         if task._stop == 'cancel':
             task.status = CANCELED
             self._cleanup_partial(task)
+            self._drop_old_partials(task, first_name)
         else:
             task.status = PAUSED
         task.speed, task.eta = 0, None
+
+    def _reparse(self, task, old, logger):
+        """直链过期：用原网址重新解析，换上新的下载地址。标题、作者、ID 这些沿用原来的（见 _IDENTITY_KEYS）：
+        文件名不变，才能接着已经下了一半的 .part 下。新地址也给字幕、弹幕、封面用。"""
+        y = yt()
+        url = old['webpage_url']
+        settings = self.get_settings()
+        ensure_js_runtime(url, settings, None, self.log)
+        opts = base_options(settings, logger)
+        opts['writesubtitles'] = True      # 和解析时一样把字幕 / 弹幕列表也取回来（不会下载）
+        with new_ydl(opts) as ydl:
+            new = y.YoutubeDL.sanitize_info(ydl.extract_info(url, download=False), True)
+        if new.get('_type') == 'playlist' or not (new.get('formats') or new.get('url')):
+            raise y.DownloadError(f'重新解析 {url} 没有拿到下载地址')
+        new.update({k: old[k] for k in _IDENTITY_KEYS if k in old})
+        task.video.info = new
+        return new
+
+    @staticmethod
+    def _wait(task, seconds):
+        """等几秒（随时可以暂停 / 取消）。返回 True 表示等的时候被暂停或取消了"""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if task._stop:
+                return True
+            time.sleep(0.2)
+        return bool(task._stop)
+
+    @staticmethod
+    def _finish(task, exists=False):
+        task.progress, task.speed, task.eta, task.stage = 1.0, 0, None, ''
+        size = _file_size(task.filepath)
+        if size:
+            # 显示实际的文件大小：清晰度选项里的大小只是预估，片段任务的预估更是整个视频的
+            task.downloaded = task.total = size
+        task.status = EXISTS if exists else DONE
 
     def _download_extras(self, task, logger):
         """字幕和弹幕单独下载：失败只记警告，不影响已经下好的视频。"""
@@ -1290,10 +1434,14 @@ class DownloadManager:
     @staticmethod
     def _recalc(task):
         streams = task.option.streams or [('?', 0)]
-        pairs = [(task._stream_progress.get(fid, (0, 0))[0], task._stream_progress.get(fid, (0, 0))[1] or est)
-                 for fid, est in streams]
-        if len(streams) == 1 and task._stream_progress and streams[0][0] not in task._stream_progress:
-            pairs = [next(iter(task._stream_progress.values()))]
+        prog = task._stream_progress
+        # 片段任务：清晰度选项里的预估大小是整个视频的，按片段的长短折算
+        scale = task.estimated_size() / task.option.size if task.section and task.option.size else 1
+        pairs = [(prog.get(fid, (0, 0))[0], prog.get(fid, (0, 0))[1] or int(est * scale)) for fid, est in streams]
+        if prog and not any(fid in prog for fid, _ in streams):
+            # 进度里的格式编号和清晰度选项里的对不上：片段下载时 ffmpeg 一次下完音视频（编号是「视频+音频」），
+            # 或者只有一路、编号写法不同。直接用进度里报的
+            pairs = list(prog.values())
         done_sum = sum(d for d, _ in pairs)
         total_sum = sum(t for _, t in pairs)
         task.downloaded, task.total = done_sum, total_sum
@@ -1339,6 +1487,27 @@ class DownloadManager:
                     os.remove(p)
                 except OSError:
                     pass
+
+    def _drop_old_partials(self, task, old_name):
+        """重新解析后文件名变了：旧名字下了一半的临时文件续不上了，删掉（不然几 GB 的 .part 一直留在下载文件夹里）。
+        只删这个任务自己的临时文件：旧名字的 .part / .ytdl / .temp，和这个任务各路格式的「.f编号」文件"""
+        base = os.path.splitext(old_name)[0] if old_name else ''
+        if not base or base == os.path.splitext(task._expected_name or '')[0]:
+            return
+        esc = glob.escape(base)
+        # 旧名字后面紧跟「.」：「标题 2.mp4.part」这类别的视频的临时文件不会被当成这个任务的
+        patterns = [esc + '.*.part', esc + '.*.part-Frag*', esc + '.*.ytdl', esc + '.temp.*']
+        patterns += [esc + '.f' + glob.escape(fid) + '.*' for fid in set(_stream_ids(task.option))]
+        removed = 0
+        for pattern in patterns:
+            for p in glob.glob(pattern):
+                try:
+                    os.remove(p)
+                    removed += 1
+                except OSError:
+                    pass
+        if removed:
+            self.log('info', f'[任务{task.id}] 文件名变了，删掉了旧名字下了一半的 {removed} 个临时文件')
 
     def running_count(self):
         return sum(1 for t in self.tasks if t.status in (RUNNING, MERGING))

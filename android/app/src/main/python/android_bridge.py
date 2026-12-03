@@ -72,6 +72,8 @@ def _use_android_error_hints():
                        '或在「设置 → 后台与网站登录 → 网站登录信息」里导入 YouTube 的登录信息')
         elif msg.startswith('该内容需要登录'):
             msg = '该内容需要登录：在「设置 → 后台与网站登录 → 网站登录信息」里登录这个网站（B站 在设置页顶部扫码登录）'
+        elif msg == _core.NO_WRITE_ACCESS:        # 手机上不能换下载文件夹
+            msg = '没有权限写入文件：在系统设置里检查本 App 的存储权限后重试'
         return msg, raw
 
     friendly._android = True
@@ -260,8 +262,11 @@ def parse(url, probe=True):
         if raw_info is None:
             if msg.startswith('暂不支持'):
                 msg = '暂不支持这个网站，网页里也没有找到视频地址（视频可能要登录才能看，或者在别的页面里）'
+            msg = core.parse_message(msg, raw)      # 解析时还没选清晰度：不说「所选清晰度已不可用」
             # outdated：报错像是解析内核过期了（界面据此马上查一次新内核）；login：要登录才能看
+            # latest_error：查到已经是最新内核时换上的话（不再叫人去更新内核）
             return json.dumps({'error': msg, 'raw': raw[:500], 'outdated': core.looks_outdated(raw),
+                               'latest_error': core.OUTDATED_LATEST_TEXT if msg == core.OUTDATED_TEXT else '',
                                'login': core.needs_login(raw)}, ensure_ascii=False)
     if raw_info.get('_type') == 'playlist':
         # 注意：sanitize_info(…, True) 会删掉 entries，所以播放列表要在清理前处理
@@ -1079,8 +1084,10 @@ def core_latest(channel='stable'):
     except Exception as e:  # noqa: BLE001
         return json.dumps({'ok': False, 'error': _net_error(e)})
     have = cu.pending_version() or cu.current_version(block=False)
-    newer = have not in ('未知', '（加载中）') and cu._norm(new) > cu._norm(have)
-    return json.dumps({'ok': True, 'latest': new, 'newer': newer})
+    known = have not in ('未知', '（加载中）')
+    newer = known and cu._norm(new) > cu._norm(have)
+    # uptodate：确实已经是最新的（当前版本查不出来时不算）
+    return json.dumps({'ok': True, 'latest': new, 'newer': newer, 'uptodate': known and not newer})
 
 
 def core_update(callback, channel='stable'):
