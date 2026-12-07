@@ -303,13 +303,13 @@ private fun PanTreeRow(s: PanShare, n: PanNode, vm: MainViewModel) {
 private fun batchStatus(st: BatchStats): Pair<String, Color> = when {
     st.total == 0 -> (if (PanEngine.alive) "任务已删除" else "等待中") to P.text3
     st.active > 0 -> ("${(st.progress * 100).toInt()}%" + if (st.phase.isNotEmpty()) " · ${st.phase}" else "") to P.brand
-    st.failed > 0 -> "${st.failed} 个文件失败" to P.err
+    st.failed > 0 -> (if (st.total > 1) "${st.failed} 个文件失败" else "下载失败") to P.err
     st.paused > 0 -> "已暂停" to P.text3
     else -> (if (st.verified == st.total) "已完成 · ✓ 校验通过" else "已完成") to P.ok
 }
 
 private fun batchDetail(st: BatchStats) = listOfNotNull(
-    if (st.total > 1 || st.active > 0) "${st.done}/${st.total} 个文件" else null,
+    if (st.total > 1) "${st.done}/${st.total} 个文件" else null,      // 一个任务（单个文件 / 一个种子）时不说「0/1 个文件」
     if (st.size > 0 && st.active > 0) "${fmtSize(st.downloaded).ifEmpty { "0 MB" }} / ${fmtSize(st.size)}"
     else if (st.size > 0) fmtSize(st.size) else null,
     if (st.speed > 0) "${fmtSize(st.speed)}/s" else null,
@@ -356,7 +356,8 @@ private fun BatchPrimaryButton(b: PanBatch, st: BatchStats, vm: MainViewModel, c
 
 private fun openBatch(b: PanBatch, ctx: Context, vm: MainViewModel) {
     val done = b.tasks().filter { it.status == "completed" && it.filePath.isNotEmpty() }
-    if (done.size == 1) openPanFile(ctx, done[0].filePath, vm) else openDownloads(ctx, vm)
+    // BT 种子下下来常常是一个文件夹：打开系统的「下载」
+    if (done.size == 1 && File(done[0].filePath).isFile) openPanFile(ctx, done[0].filePath, vm) else openDownloads(ctx, vm)
 }
 
 /** 下载页里的一批网盘文件 */
@@ -375,7 +376,7 @@ fun PanBatchCard(b: PanBatch, vm: MainViewModel) {
                 Spacer(Modifier.height(4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     PlatformTag(b.name)
-                    Text("  ${st.total} 个文件" + if (st.size > 0) " · ${fmtSize(st.size)}" else "", color = P.text3, fontSize = 12.sp,
+                    Text("  ${st.files} 个文件" + if (st.size > 0) " · ${fmtSize(st.size)}" else "", color = P.text3, fontSize = 12.sp,
                         maxLines = 1)
                 }
             }
@@ -392,11 +393,18 @@ fun PanBatchCard(b: PanBatch, vm: MainViewModel) {
                 val cloud = vm.cloud.status("batch:${b.id}")
                     ?: if (vm.cloud.isFlagged(b.id) && st.active > 0) "下完后上传云盘" to P.text3 else null
                 cloud?.let { (t, col) -> Text(t, color = col, fontSize = 12.sp) }
+                // 「传到云盘」放在状态下面（和「移除」「打开」挤在一行时，状态文字会被挤成很窄的一条）
+                val cloudAction = when {
+                    vm.cloud.groups["batch:${b.id}"]?.state == "failed" -> Triple<String, Color, () -> Unit>("重传云盘", P.err, { vm.cloud.retry("batch:${b.id}") })
+                    vm.cloud.loggedIn && st.total > 0 && st.active == 0 && st.done > 0 && vm.cloud.groups["batch:${b.id}"] == null ->
+                        Triple<String, Color, () -> Unit>("传到云盘", P.accent, { vm.cloud.uploadBatch(b) })
+                    else -> null
+                }
+                cloudAction?.let { (t, col, go) ->
+                    Text(t, color = col, fontSize = 13.sp, modifier = Modifier.padding(top = 2.dp).clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = go).padding(vertical = 4.dp))
+                }
             }
-            if (vm.cloud.loggedIn && st.total > 0 && st.active == 0 && st.done > 0 && vm.cloud.groups["batch:${b.id}"] == null)
-                TextButton(onClick = { vm.cloud.uploadBatch(b) }) { Text("传到云盘", color = P.accent) }
-            if (vm.cloud.groups["batch:${b.id}"]?.state == "failed")
-                TextButton(onClick = { vm.cloud.retry("batch:${b.id}") }) { Text("重传云盘", color = P.err) }
             TextButton(onClick = { confirm = true }) { Text(if (st.active > 0) "删除" else "移除", color = P.text3) }
             when {
                 st.active > 0 -> OutlineButton("暂停") { vm.pan.pause(b) }
@@ -420,7 +428,7 @@ fun PanBatchCard(b: PanBatch, vm: MainViewModel) {
     if (confirm) {
         AlertDialog(onDismissRequest = { confirm = false }, containerColor = P.surface, shape = RoundedCornerShape(22.dp),
             title = { Text(if (st.active > 0 || st.total > st.done) "删除这些下载任务？" else "从列表移除？", color = P.text, fontSize = 18.sp) },
-            text = { Text("「${b.title}」共 ${st.total} 个文件。可以只删任务、保留已经下载的文件，也可以连文件一起删除。",
+            text = { Text("「${b.title}」共 ${st.files} 个文件。可以只删任务、保留已经下载的文件，也可以连文件一起删除。",
                 color = P.text2, fontSize = 14.sp, lineHeight = 21.sp) },
             confirmButton = {
                 Column(horizontalAlignment = Alignment.End) {

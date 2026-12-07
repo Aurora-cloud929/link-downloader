@@ -22,7 +22,7 @@ if errorlevel 1 (
     echo 没有找到 Go，使用已有的 pan\bin\pan-engine.exe
 ) else (
     pushd pan
-    go build -trimpath -ldflags "-s -w" -o bin\pan-engine.exe .\cmd\pan-engine
+    go build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o bin\pan-engine.exe .\cmd\pan-engine
     if errorlevel 1 (
         popd
         echo 网盘引擎编译失败

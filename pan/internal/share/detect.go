@@ -1,7 +1,12 @@
 package share
 
 import (
+	"crypto/sha1"
+	"encoding/base32"
+	"encoding/hex"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -31,13 +36,20 @@ var (
 	pan123NewRe = regexp.MustCompile(`(?i)^https?://\d+\.share\.123pan\.cn/123pan/([A-Za-z0-9_-]+)`)
 	megaRe      = regexp.MustCompile(`(?i)^https?://mega\.(?:nz|co\.nz|io)/(file|folder)/([A-Za-z0-9_-]{8})(?:#([A-Za-z0-9_-]+))?(?:/(file|folder)/([A-Za-z0-9_-]{8}))?`)
 	megaOldRe   = regexp.MustCompile(`(?i)^https?://mega\.(?:nz|co\.nz)/#(F?)!([A-Za-z0-9_-]{8})(?:!([A-Za-z0-9_-]+))?(?:!([A-Za-z0-9_-]{8}))?`)
-	diskHostRe  = regexp.MustCompile(`(?i)^https?://([a-z0-9-]+\.)*(baidu\.com|quark\.cn|123pan\.com|123pan\.cn|123684\.com|123865\.com|123912\.com|123592\.com|mega\.nz|mega\.co\.nz|mega\.io)(:\d+)?(/|$)`)
+	// BT：磁力链接（btih 是 40 位十六进制或 32 位 base32）、.torrent 网址、本地 .torrent 文件（整行是路径，或拖进来的 file:/// 网址）
+	magnetRe      = regexp.MustCompile(`(?i)magnet:\?[^\s"'<>，。；！？、（）【】《》「」]+`)
+	btihRe        = regexp.MustCompile(`(?i)xt=urn:btih:([0-9a-f]{40}|[a-z2-7]{32})(?:[^0-9a-z]|$)`)
+	torrentURLRe  = regexp.MustCompile(`(?i)^https?://[^?#]+\.torrent(?:[?#]|$)`)
+	torrentPathRe = regexp.MustCompile(`(?im)^[ \t]*["']?((?:[A-Za-z]:[\\/]|/|file:///)[^"'\r\n]*?\.torrent)["']?[ \t]*$`)
+	diskHostRe    = regexp.MustCompile(`(?i)^https?://([a-z0-9-]+\.)*(baidu\.com|quark\.cn|123pan\.com|123pan\.cn|123684\.com|123865\.com|123912\.com|123592\.com|mega\.nz|mega\.co\.nz|mega\.io)(:\d+)?(/|$)`)
 )
 
 // Detect 从任意文字（例如整段分享文案）里找出所有链接和对应的提取码。
 func Detect(text string) DetectResult {
 	res := DetectResult{Shares: []Link{}, Direct: []string{}, Unknown: []string{}}
-	locs := candRe.FindAllStringIndex(text, -1)
+	// 磁力链接里常带着没编码的 Tracker / 网页源地址（&tr=http://…、&xs=https://….torrent）：找普通链接前先把磁力链接盖住
+	masked := magnetRe.ReplaceAllStringFunc(text, func(m string) string { return strings.Repeat(" ", len(m)) })
+	locs := candRe.FindAllStringIndex(masked, -1)
 	consumed := make([]bool, len(locs)+1) // segment i（第 i 个链接之前的文字）里的提取码是否已被前一个链接用掉
 	seen := map[string]bool{}
 
@@ -53,6 +65,7 @@ func Detect(text string) DetectResult {
 		return text[start:end]
 	}
 
+	detectTorrents(text, &res, seen)
 	for i, loc := range locs {
 		raw := strings.TrimRight(text[loc[0]:loc[1]], ".,;:!?)]}>'\"")
 		if !strings.HasPrefix(strings.ToLower(raw), "http") {
@@ -101,8 +114,64 @@ func Detect(text string) DetectResult {
 	return res
 }
 
+// detectTorrents 找出磁力链接和本地种子文件（http 的 .torrent 网址在 matchShare 里认）。
+func detectTorrents(text string, res *DetectResult, seen map[string]bool) {
+	add := func(l Link) {
+		key := l.Provider + ":" + l.ID
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		l.ProviderName = ProviderName(l.Provider)
+		res.Shares = append(res.Shares, l)
+	}
+	for _, raw := range magnetRe.FindAllString(text, -1) {
+		raw = strings.TrimRight(raw, ".,;:!?)]}>")
+		m := btihRe.FindStringSubmatch(raw)
+		if m == nil {
+			continue
+		}
+		ih := strings.ToLower(m[1])
+		if len(ih) == 32 { // base32 → 十六进制，同一个种子不管哪种写法都是同一个 ID
+			b, err := base32.StdEncoding.DecodeString(strings.ToUpper(ih))
+			if err != nil {
+				continue
+			}
+			ih = hex.EncodeToString(b)
+		}
+		add(Link{Provider: Torrent, ID: ih, URL: raw, Extra: map[string]string{"kind": "magnet"}})
+	}
+	for _, m := range torrentPathRe.FindAllStringSubmatch(text, -1) {
+		p := m[1]
+		if strings.HasPrefix(strings.ToLower(p), "file:///") {
+			u, err := url.Parse(p)
+			if err != nil {
+				continue
+			}
+			p = strings.TrimPrefix(u.Path, "/")
+			if !filepath.IsAbs(p) { // file:///storage/... 这类（安卓）
+				p = u.Path
+			}
+		}
+		p = filepath.Clean(p)
+		if st, err := os.Stat(p); err != nil || st.IsDir() {
+			continue
+		}
+		add(Link{Provider: Torrent, ID: TorrentLinkID(p), URL: p, Extra: map[string]string{"kind": "file"}})
+	}
+}
+
+// TorrentLinkID 给种子网址 / 本地种子文件一个稳定的 ID（磁力链接直接用 infohash）。
+func TorrentLinkID(s string) string {
+	h := sha1.Sum([]byte(strings.ToLower(s)))
+	return "u" + hex.EncodeToString(h[:8])
+}
+
 // matchShare 判断是不是网盘分享链接；matched 是链接里被识别部分的长度。
 func matchShare(raw string) (Link, int, bool) {
+	if torrentURLRe.MatchString(raw) {
+		return Link{Provider: Torrent, ID: TorrentLinkID(raw), URL: raw, Extra: map[string]string{"kind": "url"}}, len(raw), true
+	}
 	pwd := pwdFromQuery(raw)
 	if m := baiduRe.FindStringSubmatchIndex(raw); m != nil {
 		id := raw[m[2]:m[3]]

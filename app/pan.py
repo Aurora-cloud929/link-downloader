@@ -1,6 +1,7 @@
 """网盘部分：和后台的网盘下载引擎（pan-engine.exe，Go 编写，源码在 pan/）通信。
 
-引擎负责百度网盘、夸克网盘、123云盘、Mega 的分享解析、扫码登录和多连接下载（原 PanDL 网盘下载器的核心）；
+引擎负责百度网盘、夸克网盘、123云盘、Mega 的分享解析、扫码登录和多连接下载（原 PanDL 网盘下载器的核心），
+还有磁力链接 / BT 种子（打开 = 取种子信息、列文件，一个种子一个下载任务）；
 这里只把界面的操作转成请求，把引擎推来的任务变化、进度转成 Qt 信号。
 
 数据目录：%APPDATA%\\VideoDownloader\\pan（任务列表、加密保存的网盘账号、网盘下载设置）。
@@ -30,18 +31,22 @@ OLD_PANDL_DIR = os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'
 
 # 平台 ID → 名称（顺序就是界面里的顺序）
 PROVIDERS = {'baidu': '百度网盘', 'quark': '夸克网盘', 'pan123': '123云盘', 'mega': 'Mega',
+             'torrent': 'BT 种子',          # 磁力链接 / .torrent（2.7.0）
              'telegram': 'Telegram'}       # Telegram 频道也由这个引擎解析和下载（界面在 tg_ui.py）
 LOGIN_PROVIDERS = ('baidu', 'quark', 'pan123')       # Mega 不需要登录
 PROVIDER_BY_NAME = {v: k for k, v in PROVIDERS.items()}
 
 # 网盘分享链接的网址（和 pan/internal/share/detect.go 一致）：这些链接交给网盘引擎，不交给视频解析
 _PAN_URL_RE = re.compile(
-    r'^https?://(?:(?:pan|yun)\.baidu\.com/(?:s/|share/|wap/)|pan\.quark\.cn/s/'
+    r'^(?:https?://(?:(?:pan|yun)\.baidu\.com/(?:s/|share/|wap/)|pan\.quark\.cn/s/'
     r'|(?:www\.)?(?:123pan\.com|123pan\.cn|123684\.com|123865\.com|123912\.com|123592\.com)/s/'
-    r'|\d+\.share\.123pan\.cn/|mega\.(?:nz|co\.nz|io)/)', re.I)
+    r'|\d+\.share\.123pan\.cn/|mega\.(?:nz|co\.nz|io)/)'
+    r'|magnet:\?|https?://[^?#\s]+\.torrent(?:[?#]|$))', re.I)
 _PAN_TEXT_RE = re.compile(
     r'(?:pan|yun)\.baidu\.com/|pan\.quark\.cn/s/|123pan\.c(?:om|n)|123684\.com|123865\.com|123912\.com|123592\.com'
-    r'|mega\.(?:nz|co\.nz|io)/', re.I)
+    r'|mega\.(?:nz|co\.nz|io)/|magnet:\?|\.torrent\b', re.I)
+# 磁力链接（剪贴板提示用；识别和提取码这些都交给引擎）
+_MAGNET_RE = re.compile(r'magnet:\?[^\s"\'<>，。；！？、（）【】《》「」]+', re.I)
 
 # 任务状态（和引擎一致）
 QUEUED, RUNNING, PAUSED, COMPLETED, FAILED = 'queued', 'running', 'paused', 'completed', 'failed'
@@ -53,6 +58,16 @@ def is_pan_url(url):
 
 def has_pan_link(text):
     return bool(_PAN_TEXT_RE.search(text or ''))
+
+
+def without_magnets(text):
+    """去掉文字里的磁力链接：它们常带着没编码的 Tracker 地址（&tr=http://…），不能当成视频链接去解析"""
+    return _MAGNET_RE.sub(' ', text or '')
+
+
+def magnet_links(text):
+    """文字里的磁力链接（去重、保持顺序）"""
+    return list(dict.fromkeys(m.group(0).rstrip('.,;:!?)]}>') for m in _MAGNET_RE.finditer(text or '')))
 
 
 def engine_path():
@@ -366,10 +381,12 @@ class Batch:
 
     def stats(self, engine):
         ts = self.tasks(engine)
+        # total / done 数的是任务；files 数的是文件（BT 种子把勾选的多个文件合成一个任务，任务里带 files）
         st = {'total': len(ts), 'done': 0, 'failed': 0, 'running': 0, 'queued': 0, 'paused': 0,
-              'size': 0, 'downloaded': 0, 'speed': 0, 'unknown_size': False, 'verified': 0}
+              'size': 0, 'downloaded': 0, 'speed': 0, 'unknown_size': False, 'verified': 0, 'files': 0}
         for t in ts:
             s = t.get('status')
+            st['files'] += t.get('files') or 1
             st[{COMPLETED: 'done', FAILED: 'failed', RUNNING: 'running', QUEUED: 'queued', PAUSED: 'paused'}
                .get(s, 'queued')] += 1
             size = t.get('size') or 0

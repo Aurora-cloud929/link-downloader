@@ -25,6 +25,7 @@ import (
 	"pandl/internal/provider/pan123"
 	"pandl/internal/provider/quark"
 	"pandl/internal/provider/telegram"
+	"pandl/internal/provider/torrent"
 	"pandl/internal/queue"
 	"pandl/internal/share"
 )
@@ -85,6 +86,7 @@ type Core struct {
 	providers   map[string]share.Provider
 	// Telegram 是 Telegram 频道 / 群组的解析和登录（下载走同一个队列）。
 	Telegram *telegram.Manager
+	torrents *torrent.Manager // 磁力链接 / BT 种子
 
 	dataDir string
 	events  queue.EventSink
@@ -142,7 +144,9 @@ func New(opts Options) (*Core, error) {
 		events:      opts.Events,
 	}
 	c.seen = loadSeenLinks(filepath.Join(opts.DataDir, "clipboard-seen.json"))
-	for _, p := range []share.Provider{mega.New(api), baidu.New(api, accounts), quark.New(api, accounts), pan123.New(api, accounts)} {
+	c.torrents = torrent.New(opts.DataDir, q.Client())
+	for _, p := range []share.Provider{mega.New(api), baidu.New(api, accounts), quark.New(api, accounts), pan123.New(api, accounts),
+		torrent.NewProvider(c.torrents)} {
 		c.providers[p.ID()] = p
 	}
 	for _, l := range []account.Loginer{pan123.NewLoginer(api), baidu.NewLoginer(api), quark.NewLoginer(api)} {
@@ -153,6 +157,7 @@ func New(opts Options) (*Core, error) {
 	q.Register(share.Pan123, pan123.NewResolver(api, accounts))
 	q.Register(share.Baidu, baidu.NewResolver(api, accounts))
 	q.Register(share.Quark, quark.NewResolver(api, accounts))
+	q.Register(share.Torrent, torrent.NewResolver(c.torrents))
 	tgm, err := telegram.New(telegram.Options{DataDir: opts.DataDir, Protector: opts.Protector, AppVersion: opts.AppVersion})
 	if err != nil {
 		return nil, err
@@ -174,6 +179,7 @@ func (c *Core) Close() {
 	c.captchas.close()
 	c.Queue.Close()
 	c.Telegram.Close()
+	c.torrents.Close()
 }
 
 // Detect 从文字里识别链接。
@@ -310,6 +316,20 @@ func (c *Core) AddShareTasks(ctx context.Context, sid string, entries []share.En
 	files, err := c.collectFiles(ctx, sid, s.sess, entries)
 	if err != nil {
 		return res, err
+	}
+	if b, ok := s.sess.(share.Bundler); ok { // BT 种子：勾选的文件合成一个任务
+		name, size, src, err := b.Bundle(files)
+		if err != nil {
+			return res, err
+		}
+		v, err := c.Queue.Add(queue.AddRequest{Provider: s.link.Provider, Source: src, Name: name, NameFixed: true,
+			SaveDir: saveDir, Size: size, Files: len(files)})
+		if err != nil {
+			res.Errors = append(res.Errors, fmt.Sprintf("%s：%v", name, err))
+		} else {
+			res.Added = append(res.Added, v)
+		}
+		return res, nil
 	}
 
 	reqs := make([]queue.AddRequest, 0, len(files))

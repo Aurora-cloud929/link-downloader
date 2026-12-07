@@ -30,16 +30,17 @@ import javax.crypto.spec.GCMParameterSpec
 import kotlin.concurrent.thread
 
 /** 网盘引擎里的一个下载任务（一个文件）。status：queued / running / paused / completed / failed */
+/** files：任务里有几个文件（BT 种子把勾选的文件合成一个任务）；0 = 就是一个文件 */
 data class PanTask(val id: String, val provider: String, val name: String, val saveDir: String, val filePath: String,
                    val size: Long, val downloaded: Long, val status: String, val phase: String, val error: String,
-                   val speed: Long, val eta: Long, val verified: String) {
+                   val speed: Long, val eta: Long, val verified: String, val files: Int = 0) {
     val active get() = status == "running" || status == "queued"
 
     companion object {
         fun from(o: JSONObject) = PanTask(o.optString("id"), o.optString("provider"), o.optString("name"),
             o.optString("saveDir"), o.optString("filePath"), o.optLong("size", -1), o.optLong("downloaded"),
             o.optString("status"), o.optString("phase"), o.optString("error"), o.optLong("speed"), o.optLong("eta", -1),
-            o.optString("verified"))
+            o.optString("verified"), o.optInt("files"))
     }
 }
 

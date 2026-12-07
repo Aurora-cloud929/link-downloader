@@ -14,8 +14,8 @@ android {
         applicationId = "com.videodl.app"
         minSdk = 29                 // Android 10+：可以免权限写入「下载」文件夹
         targetSdk = 36
-        versionCode = 17
-        versionName = "2.6.0"
+        versionCode = 18
+        versionName = "2.7.0"
         ndk {
             abiFilters += listOf("arm64-v8a")     // 手机基本都是 arm64，只打这一种，安装包小一半
         }
@@ -84,7 +84,7 @@ val buildPanEngine = tasks.register<Exec>("buildPanEngine") {
     environment("GOARCH", "arm64")
     environment("CGO_ENABLED", "1")          // 用 Android 自己的 DNS 解析（纯 Go 在安卓上找不到 DNS 服务器）
     environment("CC", clang.absolutePath)
-    commandLine("go", "build", "-trimpath", "-ldflags", "-s -w", "-o", out.get().asFile.absolutePath, "./cmd/pan-engine")
+    commandLine("go", "build", "-tags", "nowebtorrent,purego_utp", "-trimpath", "-ldflags", "-s -w", "-o", out.get().asFile.absolutePath, "./cmd/pan-engine")
 }
 tasks.named("preBuild") { dependsOn(buildPanEngine) }
 
@@ -96,7 +96,7 @@ val ytDlpEjsVersion = "0.8.0"
 val syncPythonCore = tasks.register<Sync>("syncPythonCore") {
     from(rootProject.file("../app")) {
         include("__init__.py", "core.py", "extractors.py", "collection.py", "bilibili.py", "danmaku.py", "config.py",
-            "history.py", "fastdl.py", "core_update.py", "app_update.py", "gdrive.py", "cloud_guide.py", "secure_store.py", "runtime_update.py",
+            "history.py", "fastdl.py", "fastfd.py", "bili_lists.py", "core_update.py", "app_update.py", "gdrive.py", "cloud_guide.py", "secure_store.py", "runtime_update.py",
             "page_sniff.py", "sniffer.py", "browser.py", "comments.py", "comment_page.py",
             "fonts/VDSans-Regular.ttf", "fonts/VDSans-SemiBold.ttf", "fonts/VDSerif-Regular.ttf", "fonts/VDSerif-SemiBold.ttf",
             "fonts/OFL.txt")       // 评论存档网页里嵌的英文字体（SIL OFL）

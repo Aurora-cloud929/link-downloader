@@ -18,6 +18,10 @@ type Source struct {
 	// 读到 end 就够了；流可以比 end 多给，多出的部分不会写入）。Telegram 用：文件要通过它的接口一块一块地读。
 	// 用 Open 时 Size 必须已知。
 	Open func(ctx context.Context, offset, end int64) (io.ReadCloser, error)
+	// Fetch 不为 nil 时不用引擎下载：平台自己把数据写到 path（队列给的临时位置「正式名字.pandl」，可以是文件，
+	// 也可以是文件夹，下完由队列改成正式名字），用 report 汇报进度。
+	// ctx 取消（暂停 / 删除任务）时要尽快返回 ctx.Err()，下次继续时会再调用一次。BT 种子用。
+	Fetch func(ctx context.Context, path string, report func(FetchProgress)) error
 	// Size 是文件大小；小于 0 表示未知，引擎会先发一个探测请求。
 	Size int64
 	// NoRange 为 true 表示已知服务器不支持 Range（只能单连接从头下载）。
@@ -39,6 +43,14 @@ type Source struct {
 	// 临时文件 ID 应在获得时先通过 PersistSource 保存，不必等待整个 Resolve 结束。
 	// （例如临时转存后得到的文件 ID，下次获取地址时原样传回，善后时据此删除）。
 	Persist json.RawMessage
+}
+
+// FetchProgress 是平台自己下载（Source.Fetch）时汇报的进度。
+type FetchProgress struct {
+	Done     int64 // 已经下好（校验过）的字节
+	Size     int64 // 总大小
+	Received int64 // 这一次从网上收到的有效数据（算速度用：续传时核对已有数据不算速度）
+	Peers    int   // 正在传数据的节点数
 }
 
 type phaseKey struct{}

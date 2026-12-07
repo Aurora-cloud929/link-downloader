@@ -37,7 +37,9 @@ def _btn(text, slot, name=''):
     if name:
         b.setObjectName(name)
     b.setCursor(Qt.PointingHandCursor)
-    b.clicked.connect(slot)
+    # 一律不带参数调用：clicked 会带一个 checked=False，直接连 `lambda p=prov: …` 会把 p 顶成 False
+    # （2.7.0 前设置页网盘的扫码登录 / 重新扫码 / 退出登录就是这样坏的：引擎报 cannot unmarshal bool into … provider）
+    b.clicked.connect(lambda _=False: slot())
     return b
 
 
@@ -420,6 +422,9 @@ class SettingsPanel(ui.Overlay):
                                                      [(k, v[0]) for k, v in FILENAME_TEMPLATES.items()]))
         self._section(lay, '速度')
         self._row(lay, '同时下载的任务数', '多个视频同时下载；网速一般时 2～3 个最合适', self._spin('max_concurrent', 1, 10))
+        self._row(lay, '每个文件的连接数', '直链格式（B站、抖音、YouTube、快手等大部分视频）一个文件同时用几条连接下载：'
+                  '空闲的连接会分走别的连接剩下的部分、慢的连接自动被换下，能跑满带宽。1 = 只用一条连接',
+                  self._spin('connections', 1, 32))
         self._row(lay, '分片下载线程', '分片格式（HLS / DASH，如 X、部分 YouTube 格式）每个任务的并发连接数',
                   self._spin('fragment_threads', 1, 16))
         self._section(lay, '格式与封面')

@@ -1,6 +1,8 @@
 package share
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -84,5 +86,48 @@ func TestDetectDirectAndUnknown(t *testing.T) {
 	}
 	if len(r.Unknown) != 1 || r.Unknown[0] != "https://pan.baidu.com/disk/main" {
 		t.Fatalf("网盘非分享链接应归为无法识别：%q", r.Unknown)
+	}
+}
+
+func TestDetectTorrents(t *testing.T) {
+	hex := "08ada5a7a6183aae1e09d831df6748d566095a10"
+	r := Detect("磁力：magnet:?xt=urn:btih:08ADA5A7A6183AAE1E09D831DF6748D566095A10&dn=Sintel&tr=udp%3A%2F%2Fexplodie.org%3A6969，复制下载")
+	if len(r.Shares) != 1 || r.Shares[0].Provider != Torrent || r.Shares[0].ID != hex || r.Shares[0].Extra["kind"] != "magnet" ||
+		r.Shares[0].URL != "magnet:?xt=urn:btih:08ADA5A7A6183AAE1E09D831DF6748D566095A10&dn=Sintel&tr=udp%3A%2F%2Fexplodie.org%3A6969" {
+		t.Fatalf("十六进制磁力链接：%+v", r)
+	}
+	// 同一个种子的 base32 写法：ID 一样，算重复
+	r = Detect("magnet:?xt=urn:btih:BCW2LJ5GDA5K4HQJ3AY56Z2I2VTASWQQ\nmagnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10")
+	if len(r.Shares) != 1 || r.Shares[0].ID != hex {
+		t.Fatalf("base32 磁力链接：%+v", r)
+	}
+	r = Detect("种子 https://example.com/files/ubuntu-24.04.iso.torrent?x=1 下载")
+	if len(r.Shares) != 1 || r.Shares[0].Provider != Torrent || r.Shares[0].Extra["kind"] != "url" || len(r.Direct) != 0 {
+		t.Fatalf("种子网址：%+v", r)
+	}
+	r = Detect("magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&tr=http://tracker.example.com:80/announce" +
+		"&xs=https://webtorrent.io/torrents/sintel.torrent")
+	if len(r.Shares) != 1 || len(r.Direct) != 0 || r.Shares[0].Extra["kind"] != "magnet" {
+		t.Fatalf("磁力链接里带的地址不该单独识别：%+v", r)
+	}
+	if r := Detect("magnet:?xt=urn:btih:1234"); len(r.Shares) != 0 {
+		t.Fatalf("不完整的磁力链接不该识别：%+v", r)
+	}
+}
+
+func TestDetectLocalTorrentFile(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "我的 种子.torrent")
+	if err := os.WriteFile(p, []byte("d4:infod4:name1:aee"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{p, "\"" + p + "\"", "file:///" + filepath.ToSlash(p)} {
+		r := Detect("  " + text + "  \n")
+		if len(r.Shares) != 1 || r.Shares[0].Extra["kind"] != "file" || filepath.Clean(r.Shares[0].URL) != p {
+			t.Fatalf("%s：%+v", text, r)
+		}
+	}
+	if r := Detect(filepath.Join(dir, "不存在.torrent")); len(r.Shares) != 0 {
+		t.Fatalf("不存在的文件不该识别：%+v", r)
 	}
 }

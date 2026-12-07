@@ -30,6 +30,7 @@ from .widgets import ElidedLabel
 log = logging.getLogger(__name__)
 
 LOGOS = {'baidu': 'brand_baidupan', 'quark': 'brand_quark', 'pan123': 'brand_123pan', 'mega': 'brand_mega',
+         'torrent': 'magnet',
          'telegram': 'brand_telegram'}
 
 _EXT_ICONS = {}
@@ -647,7 +648,9 @@ class PanCard(Card):
         self.dl_btn.setEnabled(False)
         self.add_label.setText('正在添加…')
         res = self.result or {}
-        if len(picked) == 1:
+        if self.provider == 'torrent':      # 一个种子一个任务：标题就是种子名（下下来就是这个名字的文件夹）
+            title = res.get('title') or picked[0]['name']
+        elif len(picked) == 1:
             title = picked[0]['name']
         else:
             first = res.get('title') or picked[0]['name']
@@ -671,8 +674,11 @@ class PanCard(Card):
             if added:
                 self.win.pan_new_batch(self if shiboken6.isValid(self) else None, self.provider, self.link, self.pwd,
                                        title, save_dir, added)
-                self.win.notify(f'已开始下载 {len(added)} 个文件' + (f'，{len(errors)} 个没加进去' if errors else ''),
-                                'ok' if not errors else 'error')
+                if self.provider == 'torrent':      # 一个种子一个任务（里面是勾选的那些文件）
+                    self.win.notify(f'已开始下载：{title}', 'ok')
+                else:
+                    self.win.notify(f'已开始下载 {len(added)} 个文件' + (f'，{len(errors)} 个没加进去' if errors else ''),
+                                    'ok' if not errors else 'error')
             else:
                 self.win.notify('没有加入任何文件' + (f'：{errors[0]}' if errors else ''), 'error')
             for e in errors[:20]:
@@ -824,10 +830,12 @@ class PanBatchView(Card):
         b = self.batch
         st = b.stats(eng)
         total = st['total']
+        many = total > 1        # 好几个任务时才说「已完成 3/10 个文件」；BT 种子是一个任务（里面有多个文件）
         if self.compact:
-            self.tag.setText(f'{total} 个文件' if total else '网盘下载')
+            self.tag.setText(f'{st["files"]} 个文件' if total else '网盘下载')
         else:
-            bits = [f'{total} 个文件' if total else '']
+            self.more_btn.setVisible(many)
+            bits = [f'{st["files"]} 个文件' if total else '']
             if st['size'] and not st['unknown_size']:
                 bits.append(fmt_bytes(st['size']))
             cloud_text, _ = self.win.cloud_status(f'batch:{b.id}')
@@ -849,7 +857,7 @@ class PanBatchView(Card):
             phase = next((t.get('phase') for t in running if t.get('phase')), '')
             status = f'{st["progress"] * 100:.0f}%' + (f' · {phase}' if phase else '')
             role = 'brand'
-            parts = [f'已完成 {st["done"]}/{total} 个文件']
+            parts = [f'已完成 {st["done"]}/{total} 个文件' if many else '']
             if st['size']:
                 parts.append(f'{fmt_bytes(st["downloaded"])} / {fmt_bytes(st["size"])}')
             if st['speed']:
@@ -861,17 +869,17 @@ class PanBatchView(Card):
             self.b1.color_role = None
             self.b2.set_icon('x', '删除任务')
         elif st['failed']:
-            status, role = f'{st["failed"]} 个文件失败', 'err'
+            status, role = f'{st["failed"]} 个文件失败' if many else '下载失败', 'err'
             first = next((t for t in b.tasks(eng) if t.get('status') == FAILED), {})
-            parts = [f'已完成 {st["done"]}/{total} 个文件', first.get('error', '')]
+            parts = [f'已完成 {st["done"]}/{total} 个文件' if many else '', first.get('error', '')]
             self.bar.set_state(st['progress'], 'err')
             self.b1.set_icon('refresh', '重试失败的文件')
             self.b1.color_role = None
             self.b2.set_icon('x', '删除任务')
         elif st['paused']:
             status, role = '已暂停', 'text3'
-            parts = [f'已完成 {st["done"]}/{total} 个文件', f'{fmt_bytes(st["downloaded"])} / {fmt_bytes(st["size"])}'
-                     if st['size'] else '']
+            parts = [f'已完成 {st["done"]}/{total} 个文件' if many else '',
+                     f'{fmt_bytes(st["downloaded"])} / {fmt_bytes(st["size"])}' if st['size'] else '']
             self.bar.set_state(st['progress'], 'text4')
             self.b1.set_icon('play', '继续')
             self.b1.color_role = None
@@ -1281,11 +1289,11 @@ class PanMixin:
                 b.state = 'done'
                 if self.history and b.id > 0:
                     self.history.update_batch(b.id, state='done')
-                what = 'Telegram' if b.provider == 'telegram' else '网盘'
+                what = {'telegram': 'Telegram', 'torrent': 'BT '}.get(b.provider, '网盘')
                 self.notify(f'{what}下载完成：{b.title}', 'ok')
                 self.cloud_batch_finished(b)
                 if self.settings.notify_done and not self.isActiveWindow():
-                    self._tray_message(f'{what}下载完成', f'{b.title}（{st["total"]} 个文件）')
+                    self._tray_message(f'{what}下载完成', f'{b.title}（{st["files"]} 个文件）')
                 if self.settings.notify_sound:
                     try:
                         import winsound
@@ -1294,9 +1302,11 @@ class PanMixin:
                         QApplication.beep()
             elif st['failed'] and getattr(b, '_warned', 0) != st['failed']:
                 b._warned = st['failed']
-                self.notify(f'{b.title}：{st["failed"]} 个文件下载失败，可以在「下载」页重试', 'error')
+                what = {'telegram': 'Telegram', 'torrent': 'BT '}.get(b.provider, '网盘')
+                failed = f'{st["failed"]} 个文件下载失败' if st['total'] > 1 else '下载失败'
+                self.notify(f'{b.title}：{failed}，可以在「下载」页重试', 'error')
                 if self.settings.notify_done and not self.isActiveWindow():
-                    self._tray_message('网盘下载失败', f'{b.title}\n{st["failed"]} 个文件失败', QSystemTrayIcon.Warning)
+                    self._tray_message(f'{what}下载失败', f'{b.title}\n{failed}', QSystemTrayIcon.Warning)
 
     def _pan_active_ids(self, b, statuses):
         return [t['id'] for t in b.tasks(self.pan) if t.get('status') in statuses]
@@ -1323,7 +1333,8 @@ class PanMixin:
     def pan_delete_batch(self, b, delete_files=None):
         st = b.stats(self.pan)
         if delete_files is None:
-            choice = ui.ask(self, f'删除「{b.title}」的 {st["total"]} 个下载任务？', '没下完的会停止。',
+            q = f'删除「{b.title}」的 {st["total"]} 个下载任务？' if st['total'] > 1 else f'删除下载任务「{b.title}」？'
+            choice = ui.ask(self, q, '没下完的会停止。',
                             (('取消', None, ''), ('连同已下载的文件一起删除', 'drop', 'danger'),
                              ('只删除任务，保留文件', 'keep', 'primary')), width=560)
             if choice not in ('keep', 'drop'):

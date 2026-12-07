@@ -130,6 +130,10 @@ object DownloadRepo {
                     val files = r.getJSONArray("files").let { a -> List(a.length()) { File(a.getString(it)) } }
                     val stop = { task.isCancelled }
                     if (stop()) throw CancellationException("已取消")
+                    if (r.optBoolean("gallery")) {
+                        saveGallery(task, r, files, stop)
+                        return@withPermit
+                    }
                     var ext = r.optString("ext", "mp4")
                     var output = if (files.size == 2) {
                         setStatus(task, "merging")
@@ -235,6 +239,37 @@ object DownloadRepo {
                 }
             }
         }
+    }
+
+    /** 图文帖：图片（和实况视频）存进相册的「链接解析下载器/<标题>」文件夹；只有一张图时直接放在「链接解析下载器」里 */
+    private suspend fun saveGallery(task: DownloadTask, r: org.json.JSONObject, files: List<File>, stop: () -> Boolean) {
+        setStatus(task, "saving")
+        val title = Storage.safeName(r.getString("title"), 40)
+        val folder = if (files.size > 1) title else ""
+        var first: Uri? = null
+        var total = 0L
+        for (f in files) {
+            if (stop()) throw CancellationException("已取消")
+            val mime = Storage.mimeOf(f.extension)
+            val uri = Storage.saveToPictures(app, f, folder, if (files.size > 1) f.name else "$title.${f.extension}", mime, stop)
+            if (first == null) { first = uri; task.mime = mime }
+            total += f.length()
+        }
+        setStatus(task, "finishing")
+        val usedIndex = r.optInt("index", task.optIndex)
+        runCatching { PyBridge.historyAdd(task.item.key, usedIndex, first.toString(), total) }
+        val count = r.optInt("count", files.size)
+        withContext(Dispatchers.Main) {
+            task.savedUri = first
+            task.savedTag = r.getString("tag")
+            task.done = total
+            task.total = total
+            task.progress = 1f
+            task.status = "done"
+            onMessage?.invoke("✓ 已保存 $count 张图片到相册「${Storage.FOLDER}" + (if (folder.isNotEmpty()) "/$folder" else "") + "」")
+            onDone?.invoke(task)
+        }
+        Notifier.done(app, task)
     }
 
     /** 返回 (弹幕版视频, 原始弹幕 XML) */

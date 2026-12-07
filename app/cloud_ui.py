@@ -103,6 +103,8 @@ class CloudMixin:
 
     @staticmethod
     def _with_sidecars(path):
+        if path and os.path.isdir(path):        # 图文：文件夹里的图片 / 实况视频逐个上传
+            return sorted(os.path.join(path, n) for n in os.listdir(path) if not n.endswith('.part'))
         return [path] + gdrive.sidecars(path) if path else []
 
     def _task_path(self, task):
@@ -164,7 +166,13 @@ class CloudMixin:
             self._cloud_rec_views.pop(rec_id, None)
 
     def cloud_upload_batch(self, b, manual=False):
-        paths = b.done_paths(self.pan)
+        paths = []
+        for p in b.done_paths(self.pan):
+            if p and os.path.isdir(p):      # BT 种子下下来是一个文件夹：里面的文件逐个上传（保留子文件夹）
+                for root, _dirs, names in os.walk(p):
+                    paths += sorted(os.path.join(root, n) for n in names if not n.endswith('.part'))
+            else:
+                paths.append(p)
 
         def folder_of(p):
             rel = os.path.relpath(os.path.dirname(p), b.save_dir) if b.save_dir else ''

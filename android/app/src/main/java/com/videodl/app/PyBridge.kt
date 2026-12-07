@@ -31,6 +31,13 @@ object PyBridge {
 
     fun collectionEntries(key: String): JSONObject = JSONObject(module.callAttr("collection_entries", key).toString())
 
+    /** B站 列表（UP 主主页 / 收藏夹…）的选集面板换来源：{entries, source} 或 {error} */
+    fun collectionSwitch(key: String, source: String): JSONObject =
+        JSONObject(module.callAttr("collection_switch", key, source).toString())
+
+    /** 我的 B站 收藏夹（要登录）：{playlist} 或 {error} */
+    fun biliFavorites(): JSONObject = JSONObject(module.callAttr("bili_favorites").toString())
+
     fun download(key: String, index: Int, outDir: String, cb: DownloadCallback, wantSubs: Boolean): JSONObject =
         JSONObject(module.callAttr("download", key, index, outDir, cb, wantSubs).toString())
 
@@ -110,6 +117,8 @@ object PyBridge {
 
     fun setCodecPref(pref: String) { module.callAttr("set_codec_pref", pref) }
     fun setShowHdr(on: Boolean) { module.callAttr("set_show_hdr", on) }
+    /** 直链多连接下载：每个文件同时用几条连接（1–32） */
+    fun setConnections(n: Int) { module.callAttr("set_connections", n) }
 
     fun extractUrls(text: String): List<String> {
         val arr = JSONArray(module.callAttr("extract_urls", text).toString())

@@ -18,10 +18,11 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 
 val PAN_PROVIDERS = linkedMapOf("baidu" to "百度网盘", "quark" to "夸克网盘", "pan123" to "123云盘", "mega" to "Mega",
+    "torrent" to "BT 种子",          // 磁力链接 / 种子文件（2.7.0），也由网盘引擎下载
     "telegram" to "Telegram")       // Telegram 频道也由网盘引擎解析和下载（TgModel.kt）
 val PAN_LOGIN_PROVIDERS = listOf("baidu", "quark", "pan123")
 val PAN_LOGOS = mapOf("baidu" to "brand_baidupan", "quark" to "brand_quark", "pan123" to "brand_123pan", "mega" to "brand_mega",
-    "telegram" to "brand_telegram")
+    "torrent" to "magnet", "telegram" to "brand_telegram")
 
 /** 网盘分享里的一个文件 / 文件夹（文件树的一行）。state：勾选状态，文件夹可能是「部分勾选」。 */
 class PanNode(val entry: JSONObject, val depth: Int, val parent: PanNode?) {
@@ -88,8 +89,10 @@ class PanBatch(val id: Long, val provider: String, val title: String, val url: S
     }
 }
 
+/** total / done 数的是任务；files 数的是文件（BT 种子一个任务里有好几个文件） */
 data class BatchStats(val total: Int, val done: Int, val failed: Int, val running: Int, val queued: Int, val paused: Int,
-                      val size: Long, val downloaded: Long, val speed: Long, val verified: Int, val phase: String) {
+                      val size: Long, val downloaded: Long, val speed: Long, val verified: Int, val phase: String,
+                      val files: Int = total) {
     val active get() = running + queued
     val progress get() = if (size > 0) (downloaded.toFloat() / size).coerceIn(0f, 1f) else if (total > 0 && done == total) 1f else 0f
     val eta get() = if (speed > 0 && size > downloaded) (size - downloaded) / speed else 0L
@@ -123,11 +126,12 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
     private val warned = HashMap<Long, Int>()
 
     companion object {
-        private val PAN_URL = Regex("^https?://(?:(?:pan|yun)\\.baidu\\.com/(?:s/|share/|wap/)|pan\\.quark\\.cn/s/" +
+        private val PAN_URL = Regex("^(?:https?://(?:(?:pan|yun)\\.baidu\\.com/(?:s/|share/|wap/)|pan\\.quark\\.cn/s/" +
             "|(?:www\\.)?(?:123pan\\.com|123pan\\.cn|123684\\.com|123865\\.com|123912\\.com|123592\\.com)/s/" +
-            "|\\d+\\.share\\.123pan\\.cn/|mega\\.(?:nz|co\\.nz|io)/)", RegexOption.IGNORE_CASE)
+            "|\\d+\\.share\\.123pan\\.cn/|mega\\.(?:nz|co\\.nz|io)/)" +
+            "|magnet:\\?|https?://[^?#\\s]+\\.torrent(?:[?#]|$))", RegexOption.IGNORE_CASE)      // 磁力 / 种子网址交给 BT
         private val PAN_TEXT = Regex("(?:pan|yun)\\.baidu\\.com/|pan\\.quark\\.cn/s/|123pan\\.c(?:om|n)|123684\\.com|123865\\.com" +
-            "|123912\\.com|123592\\.com|mega\\.(?:nz|co\\.nz|io)/", RegexOption.IGNORE_CASE)
+            "|123912\\.com|123592\\.com|mega\\.(?:nz|co\\.nz|io)/|magnet:\\?|\\.torrent\\b", RegexOption.IGNORE_CASE)
 
         fun isPanUrl(url: String) = PAN_URL.containsMatchIn(url)
         fun hasPanLink(text: String) = PAN_TEXT.containsMatchIn(text)
@@ -355,7 +359,9 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
     }
 
     // ---- 下载
-    fun saveDir(provider: String) = File(PanEngine.downloadRoot(), PAN_PROVIDERS[provider] ?: provider).path
+    /** BT 种子放在「下载/链接解析下载器/BT 种子」（和「网盘」「Telegram」并列），网盘的在「网盘/<网盘名>」 */
+    fun saveDir(provider: String) = if (provider == "torrent") File(PanEngine.downloadRoot().parentFile, "BT 种子").path
+        else File(PanEngine.downloadRoot(), PAN_PROVIDERS[provider] ?: provider).path
 
     fun download(s: PanShare) {
         if (s.adding || s.state != "list") return
@@ -373,7 +379,9 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
         }
         s.adding = true
         s.addNote = "正在添加…"
-        val title = if (picked.size == 1) picked[0].name else "${s.title.ifEmpty { picked[0].name }} 等 ${picked.size} 项"
+        // BT：一个种子一个任务，标题就是种子名（下下来就是这个名字的文件夹）
+        val title = if (s.provider == "torrent") s.title.ifEmpty { picked[0].name }
+            else if (picked.size == 1) picked[0].name else "${s.title.ifEmpty { picked[0].name }} 等 ${picked.size} 项"
         val entries = JSONArray(picked.map { it.entry })
         s.req = PanEngine.call("addShareTasks", JSONObject().put("sessionId", s.session).put("entries", entries)
             .put("saveDir", dir.path)) { r, e ->
@@ -397,7 +405,8 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
             s.batchIds.add(b.id)
             saveBatches()
             DownloadService.start(app)
-            vm.toast("✓ 已开始下载 ${ids.size} 个文件，进度在通知栏" + if (errors > 0) "（$errors 个没加进去）" else "")
+            vm.toast(if (s.provider == "torrent") "✓ 已开始下载：$title，进度在通知栏"
+                     else "✓ 已开始下载 ${ids.size} 个文件，进度在通知栏" + if (errors > 0) "（$errors 个没加进去）" else "")
         }
     }
 
@@ -412,7 +421,8 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
         }
         return BatchStats(ts.size, ts.count { it.status == "completed" }, ts.count { it.status == "failed" },
             ts.count { it.status == "running" }, ts.count { it.status == "queued" }, ts.count { it.status == "paused" },
-            size, dl, speed, ts.count { it.verified.isNotEmpty() }, ts.firstOrNull { it.status == "running" && it.phase.isNotEmpty() }?.phase ?: "")
+            size, dl, speed, ts.count { it.verified.isNotEmpty() }, ts.firstOrNull { it.status == "running" && it.phase.isNotEmpty() }?.phase ?: "",
+            ts.sumOf { if (it.files > 0) it.files else 1 })
     }
 
     private fun checkBatches() {
@@ -427,13 +437,13 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
             if (st.done == st.total) {
                 b.state = "done"
                 changed = true
-                val what = if (b.provider == "telegram") "Telegram" else "网盘"
+                val what = when (b.provider) { "telegram" -> "Telegram"; "torrent" -> "BT "; else -> "网盘" }
                 vm.toast("✓ ${what}下载完成：${b.title}")
-                Notifier.panDone(app, b.title, st.total, b.saveDir, what)
+                Notifier.panDone(app, b.title, st.files, b.saveDir, what)
                 vm.cloud.batchFinished(b)
             } else if (st.failed > 0 && warned[b.id] != st.failed) {
                 warned[b.id] = st.failed
-                vm.toast("${b.title}：${st.failed} 个文件下载失败，可以在「下载」页重试")
+                vm.toast("${b.title}：" + (if (st.total > 1) "${st.failed} 个文件下载失败" else "下载失败") + "，可以在「下载」页重试")
             }
         }
         if (changed) saveBatches()

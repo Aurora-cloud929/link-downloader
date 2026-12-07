@@ -46,6 +46,18 @@ object Storage {
         }
     }
 
+    /** 图文帖的图片（和实况视频）存到相册：「图片/链接解析下载器/<标题>/」。视频走视频库（同一个文件夹，相册里一起显示）。 */
+    fun saveToPictures(ctx: Context, src: File, folder: String, displayName: String, mime: String,
+                       isCancelled: () -> Boolean = { false }): Uri {
+        val dir = "${Environment.DIRECTORY_PICTURES}/$FOLDER" + if (folder.isNotEmpty()) "/$folder" else ""
+        val collection = if (mime.startsWith("video/")) MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                         else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        return save(ctx, collection, dir, displayName, mime) { out ->
+            if (isCancelled()) throw java.util.concurrent.CancellationException("已取消")
+            src.inputStream().use { it.copyTo(out) }
+        }
+    }
+
     /** 封面存到相册（「图片/链接解析下载器」），统一转成 JPG，相册和各种 App 都能直接看。 */
     fun saveCover(ctx: Context, src: File, displayName: String): Uri {
         val dir = "${Environment.DIRECTORY_PICTURES}/$FOLDER"
@@ -91,6 +103,11 @@ object Storage {
         "mp3" -> "audio/mpeg"
         "jpg", "jpeg" -> "image/jpeg"
         "webp" -> "image/webp"
+        "png" -> "image/png"
+        "gif" -> "image/gif"
+        "heic" -> "image/heic"
+        "avif" -> "image/avif"
+        "mov" -> "video/quicktime"
         "xml" -> "text/xml"
         else -> "application/octet-stream"
     }

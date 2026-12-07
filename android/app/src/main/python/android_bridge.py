@@ -98,6 +98,7 @@ _media_caps = None
 _show_hdr = True                     # 列出 HDR / 杜比视界版本
 _codec_pref = 'compat'               # 编码偏好：compat 兼容优先 / quality 体积优先 / best 画质优先，和电脑版同名
 _CONTAINER = '_vd_container'         # 写在格式信息里：这条视频流合并成 mp4 还是 webm
+_connections = 8                     # 直链多连接下载：每个文件同时用几条连接（设置里改，和电脑版同一个意思）
 
 
 def set_media_caps(caps):
@@ -109,6 +110,15 @@ def set_media_caps(caps):
 def set_show_hdr(on):
     global _show_hdr
     _show_hdr = bool(on)
+
+
+def set_connections(n):
+    """设置里改了「每个文件的连接数」（1–32）"""
+    global _connections
+    try:
+        _connections = min(max(int(n), 1), 32)
+    except (TypeError, ValueError):
+        _connections = 8
 
 
 def set_codec_pref(pref):
@@ -247,6 +257,9 @@ def parse(url, probe=True):
     出错：{error}
     """
     core = _core
+    bili = _bili_list_result(url)
+    if bili is not None:
+        return json.dumps(bili, ensure_ascii=False)
     s = _settings()
     logger = core._Logger()
     opts = core.base_options(s, logger)
@@ -273,6 +286,70 @@ def parse(url, probe=True):
         return json.dumps(_playlist_result(raw_info, url, s, logger), ensure_ascii=False)
     return json.dumps(_video_result(core.yt().YoutubeDL.sanitize_info(raw_info, True), url, s, logger, probe),
                       ensure_ascii=False)
+
+
+def _bili_error(e):
+    """bili_lists 的报错是按电脑版写的（「左下角头像菜单里扫码登录」）：换成手机版的入口"""
+    return str(e).replace('左下角头像菜单里', '在「设置」页顶部')
+
+
+def _bili_list_result(url):
+    """B站 UP 主主页 / 收藏夹 / 合集 / 系列 / 稍后再看（同电脑版 core.Parser._bili_list）：自己读列表，
+    返回 {playlist: …}（带 sources / source / key，选集面板里可以切换来源）或 {error}；不是这类链接返回 None"""
+    if 'bilibili.com' not in url and 'b23.tv' not in url and 'bili2233.cn' not in url:
+        return None
+    from app import bili_lists
+    proxy = _settings().proxy
+    m = bili_lists.match(url)
+    if m is None and bili_lists.is_short(url):
+        try:
+            m = bili_lists.match(bili_lists.resolve_short(url, proxy))
+        except Exception:  # noqa: BLE001 - 短链跳转失败：交给 yt-dlp 照常解析
+            m = None
+    if m is None:
+        return None
+    try:
+        col = bili_lists.collection(m, proxy)
+    except Exception as e:  # noqa: BLE001
+        return {'error': f'读取 B站 列表失败：{_bili_error(e)}'}
+    if not col.get('entries') and len(col.get('sources') or []) <= 1:
+        return {'error': '这个列表是空的（或者全是音频 / 课程，不是视频）'}
+    return {'playlist': _list_sheet(col)}
+
+
+def _list_sheet(col):
+    """B站 列表 → 选集面板的内容；列表本身留在 _cols 里（切换来源时用）"""
+    key = f'bililist:{id(col)}'
+    with _lock:
+        _cols[key] = col
+    return {'key': key, 'kind': col['kind'], 'title': col.get('title') or '', 'current': -1,
+            'entries': col.get('entries') or [], 'source': col.get('source') or '',
+            'sources': [{'key': x['key'], 'label': x.get('label') or x.get('title') or '', 'count': x.get('count') or 0}
+                        for x in col.get('sources') or []]}
+
+
+def collection_switch(key, source):
+    """选集面板里换了来源（投稿 / 某个收藏夹 / 合集…）：返回 {entries, source} 或 {error}"""
+    with _lock:
+        col = _cols.get(key)
+    if not col:
+        return json.dumps({'error': '列表已过期，请重新解析'}, ensure_ascii=False)
+    from app import bili_lists
+    try:
+        entries = bili_lists.switch(col, source, _settings().proxy)
+    except Exception as e:  # noqa: BLE001
+        return json.dumps({'error': _bili_error(e)}, ensure_ascii=False)
+    return json.dumps({'entries': entries, 'source': source}, ensure_ascii=False)
+
+
+def bili_favorites():
+    """「我的 B站 收藏夹」：自己的全部收藏夹（含私密）、收藏的合集、稍后再看。返回 {playlist} 或 {error}"""
+    from app import bili_lists
+    try:
+        col = bili_lists.my_collection(_settings().proxy)
+    except Exception as e:  # noqa: BLE001
+        return json.dumps({'error': _bili_error(e)}, ensure_ascii=False)
+    return json.dumps({'playlist': _list_sheet(col)}, ensure_ascii=False)
 
 
 def _is_full_video(e):
@@ -334,9 +411,10 @@ def _video_result(info, url, s, logger, probe=True):
         dur = int(round(info.get('duration') or 0))
         length = (f'{dur // 3600}:{dur // 60 % 60:02d}:{dur % 60:02d}' if dur >= 3600 else f'{dur // 60:02d}:{dur % 60:02d}') \
             if dur else ''
+        summary = core.gallery_summary(info) if core.is_gallery(info) else \
+            ' · '.join(x for x in (length, f'最高 {best}' if best else '') if x)
         _history.add_parse('video', video_key(info), info.get('title') or url, core.platform_name(info),
-                           info.get('uploader') or info.get('channel') or '', info.get('webpage_url') or url,
-                           ' · '.join(x for x in (length, f'最高 {best}' if best else '') if x))
+                           info.get('uploader') or info.get('channel') or '', info.get('webpage_url') or url, summary)
     except Exception:  # noqa: BLE001 - 记不上历史不影响解析
         pass
     return {
@@ -353,6 +431,7 @@ def _video_result(info, url, s, logger, probe=True):
         'comment_count': info.get('comment_count') or 0,
         'history': hist,
         'collection': _col_summary(col),
+        'gallery': core.gallery_summary(info) if core.is_gallery(info) else '',      # 图文帖：「17 张图片」
         'options': [{'label': o.label, 'tag': o.tag, 'kind': o.kind, 'size': o.size, 'res': o.res,
                      'streams': len(o.streams)} for o in options],
     }
@@ -418,6 +497,17 @@ def download(key, index, out_dir, callback, want_subs=True):
         info, options = _infos[key]
     opt = options[index]
     os.makedirs(out_dir, exist_ok=True)
+    if opt.kind == 'gallery':
+        try:
+            files = _download_gallery(info, opt, out_dir, callback)
+        except _Cancelled:
+            return json.dumps({'error': '已取消', 'cancelled': True}, ensure_ascii=False)
+        except Exception as e:  # noqa: BLE001
+            return json.dumps({'error': core.friendly_error(e)[0]}, ensure_ascii=False)
+        return json.dumps({'files': files, 'gallery': True, 'subs': [], 'title': info.get('title') or info.get('id'),
+                           'tag': opt.tag, 'index': index, 'fallback': '', 'nodes': [],
+                           'ext': os.path.splitext(files[0])[1].lstrip('.') or 'jpg',
+                           'count': len(info.get('vd_gallery') or [])}, ensure_ascii=False)
     first_error = None
     for cand in [opt] + _fallback_options(options, opt):
         if callback.is_cancelled():
@@ -443,6 +533,65 @@ def download(key, index, out_dir, callback, want_subs=True):
 
 class _Cancelled(Exception):
     pass
+
+
+def _download_gallery(info, opt, out_dir, callback):
+    """图文：几张图同时下到 out_dir（「标题_01.jpg」…，实况视频和它那张图同名；只有一张图时就叫「标题.jpg」）。
+    扩展名按文件真实格式纠正（core.fetch_file）。返回文件列表；取消抛 _Cancelled，有文件下载失败抛第一个错误。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from yt_dlp.utils import sanitize_filename
+    core = _core
+    jobs = core.gallery_files(info, opt.format == 'gallery+live')
+    if not jobs:
+        raise RuntimeError('这个图文里没有找到图片')
+    title = info.get('title') or info.get('id') or 'image'
+    short = sanitize_filename(title)[:40].strip(' .') or 'image'
+    width = max(2, len(str(len(info.get('vd_gallery') or []) or len(jobs))))
+    paths = [os.path.join(out_dir, f'{short}.{ext}' if len(jobs) == 1 else f'{short}_{i:0{width}d}.{ext}')
+             for i, _u, _h, ext, _live in jobs]
+    n = len(jobs)
+    lock = threading.Lock()
+    got = {'bytes': 0, 'done': 0, 'last': 0.0}
+    results, errors = [None] * n, []
+    t0 = time.monotonic()
+
+    def report(force=False):
+        now = time.monotonic()
+        if not force and now - got['last'] < 0.3:
+            return
+        got['last'] = now
+        total = got['bytes'] * n // got['done'] if got['done'] else 0      # 按已下好的平均大小估算
+        callback.on_progress(got['bytes'], total, got['bytes'] / max(now - t0, 0.5), f'{got["done"]}/{n} 个文件')
+
+    def on_bytes(k):
+        with lock:
+            got['bytes'] += k
+        report()
+
+    with core.new_ydl(core.base_options(_settings(), core._Logger())) as ydl:
+        def one(i):
+            _idx, urls, headers, _ext, _live = jobs[i]
+            _size, final = core.fetch_file(ydl, urls, headers, paths[i], on_bytes, callback.is_cancelled)
+            with lock:
+                got['done'] += 1
+                results[i] = final
+            report(force=True)
+
+        report(force=True)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for fut in [pool.submit(one, i) for i in range(n)]:
+                try:
+                    fut.result()
+                except core._Stopped:
+                    pass
+                except Exception as e:  # noqa: BLE001 - 一张失败不影响别的，最后报第一个错误
+                    errors.append(e)
+    if callback.is_cancelled():
+        raise _Cancelled()
+    if errors:
+        raise errors[0]
+    return [p for p in results if p]
 
 
 def _fallback_options(options, opt, limit=2):
@@ -590,7 +739,10 @@ def _fast_download(info, f, fid, out_dir, callback, on_prog, stage):
             urls = fastdl.rank_urls(urls, headers, opener, is_cancelled=callback.is_cancelled)
         safe_fid = re.sub(r'[^\w.-]+', '_', str(fid))
         path = os.path.join(out_dir, f'{info.get("id") or "video"}.{safe_fid}.{f.get("ext") or "mp4"}')
+        # YouTube 一次要太大一段会被限速：yt-dlp 给的分块大小（http_chunk_size，10MB）就是每次请求最多要多少
+        chunk = (f.get('downloader_options') or {}).get('http_chunk_size') or 0
         fastdl.FastDownloader(urls, headers, path, opener, on_progress=on_prog, is_cancelled=callback.is_cancelled,
+                              connections=_connections, max_request=chunk,
                               total_hint=f.get('filesize') or f.get('filesize_approx') or 0).run()
     return path, urlparse(urls[0]).hostname or ''
 
@@ -695,8 +847,9 @@ def history_add(key, index, uri, size, suffix=''):
         return
     v_title = info.get('title') or info.get('id')
     from app.history import video_key
+    count = len(info.get('vd_gallery') or []) if options[index].kind == 'gallery' else 0     # 图文：几张图
     _history.add_record(video_key(info), v_title, _core.platform_name(info), info.get('uploader') or '',
-                        info.get('webpage_url') or '', options[index].tag + suffix, uri, int(size or 0))
+                        info.get('webpage_url') or '', options[index].tag + suffix, uri, int(size or 0), count=count)
 
 
 def history_list(search='', section=-1):
@@ -794,8 +947,12 @@ def _cover_url(info):
     return url
 
 
+# 磁力链接交给网盘引擎（BT 种子）。它里面常带着没编码的 Tracker / 网页源地址（&tr=http://…），找视频链接前先去掉
+_MAGNET_RE = re.compile(r'magnet:\?[^\s"\'<>，。；！？、（）【】《》「」]+', re.I)
+
+
 def extract_urls(text):
-    return json.dumps(_core.extract_urls(text))
+    return json.dumps(_core.extract_urls(_MAGNET_RE.sub(' ', text or '')))
 
 
 # ---------------------------------------------------------------- B站登录（App 内网页登录后，把 cookies 交给这里）

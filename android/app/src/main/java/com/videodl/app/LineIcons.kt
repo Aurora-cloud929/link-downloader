@@ -56,6 +56,7 @@ object LineIcons {
     val PlayCircle by lazy { build("play_circle", listOf("M3.5,12a8.5,8.5 0 1,0 17,0a8.5,8.5 0 1,0 -17,0Z", "M10.2 8.8v6.4l5-3.2z"), listOf()) }
     val Refresh by lazy { build("refresh", listOf("M19.5 12a7.5 7.5 0 1 1-2.3-5.4M19.5 4.5v4.2h-4.2"), listOf()) }
     val List by lazy { build("list", listOf("M9 6.5h11M9 12h11M9 17.5h11"), listOf("M3.7,6.5a1.1,1.1 0 1,0 2.2,0a1.1,1.1 0 1,0 -2.2,0Z", "M3.7,12a1.1,1.1 0 1,0 2.2,0a1.1,1.1 0 1,0 -2.2,0Z", "M3.7,17.5a1.1,1.1 0 1,0 2.2,0a1.1,1.1 0 1,0 -2.2,0Z")) }
+    val Magnet by lazy { build("magnet", listOf("M5 3.5h4.5v7.5a2.5 2.5 0 0 0 5 0V3.5H19V11a7 7 0 0 1-14 0z", "M5 7.5h4.5M14.5 7.5H19"), listOf()) }
     val Clipboard by lazy { build("clipboard", listOf("M7.5,5h9a2,2 0 0 1 2,2v11.5a2,2 0 0 1 -2,2h-9a2,2 0 0 1 -2,-2v-11.5a2,2 0 0 1 2,-2Z", "M9 5V4.3a.8.8 0 0 1 .8-.8h4.4a.8.8 0 0 1 .8.8V5M9 11h6M9 14.5h4"), listOf()) }
     val Copy by lazy { build("copy", listOf("M10.5,8.5h7a2,2 0 0 1 2,2v7a2,2 0 0 1 -2,2h-7a2,2 0 0 1 -2,-2v-7a2,2 0 0 1 2,-2Z", "M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"), listOf()) }
     val Globe by lazy { build("globe", listOf("M3.5,12a8.5,8.5 0 1,0 17,0a8.5,8.5 0 1,0 -17,0Z", "M3.5 12h17M12 3.5c2.4 2.5 3.4 5.3 3.4 8.5s-1 6-3.4 8.5c-2.4-2.5-3.4-5.3-3.4-8.5s1-6 3.4-8.5z"), listOf()) }
@@ -160,6 +161,7 @@ object LineIcons {
         "play_circle" to { PlayCircle },
         "refresh" to { Refresh },
         "list" to { List },
+        "magnet" to { Magnet },
         "clipboard" to { Clipboard },
         "copy" to { Copy },
         "globe" to { Globe },

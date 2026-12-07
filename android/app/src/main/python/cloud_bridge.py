@@ -112,7 +112,14 @@ def add_files(paths_json, provider_name, ts, save_dir, title, group, keep_local)
         return 0
     g = _gd()
     n = 0
+    files = []
     for p in json.loads(paths_json):
+        if os.path.isdir(p):        # BT 种子下下来是一个文件夹：里面的文件逐个上传（保留子文件夹）
+            for root, _dirs, names in os.walk(p):
+                files += sorted(os.path.join(root, x) for x in names if not x.endswith('.part'))
+        else:
+            files.append(p)
+    for p in files:
         if not os.path.isfile(p):
             continue
         rel = os.path.relpath(os.path.dirname(p), save_dir) if save_dir else ''

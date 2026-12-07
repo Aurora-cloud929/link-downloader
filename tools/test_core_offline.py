@@ -12,6 +12,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 
@@ -43,8 +44,8 @@ class _Server:
                 outer.seen.append((self.headers.get('Host'), self.path, self.headers.get('Cookie')))
                 try:
                     handler(self, n)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass                  # 客户端发现内容不对主动断开
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass                  # 客户端发现内容不对 / 这段被别的连接接走，主动断开
 
         lock = threading.Lock()
         self.srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
@@ -355,6 +356,224 @@ class FastDownloadTest(unittest.TestCase):
             self.assertTrue(bad)
         finally:
             srv.close()
+
+
+    @staticmethod
+    def _range_server(data, delay=lambda start: 0.0, sent=None):
+        """支持 Range 的服务器：每 64KB 停 delay(这一段的起点) 秒（模拟慢线路），sent 记下一共发了多少字节"""
+        def handle(h, n):
+            rng = h.headers.get('Range', '') or f'bytes=0-{len(data) - 1}'
+            a, b = rng.replace('bytes=', '').split('-')
+            a, b = int(a), min(int(b), len(data) - 1)
+            h.send_response(206)
+            h.send_header('Content-Range', f'bytes {a}-{b}/{len(data)}')
+            h.send_header('Content-Length', str(b - a + 1))
+            h.end_headers()
+            pause = delay(a)
+            for i in range(a, b + 1, 64 * 1024):
+                chunk = data[i:min(i + 64 * 1024, b + 1)]
+                h.wfile.write(chunk)
+                if sent is not None:
+                    sent.append(len(chunk))
+                if pause:
+                    time.sleep(pause)
+        return _Server(handle)
+
+    def test_resume_only_fetches_the_rest(self):
+        """暂停（取消）后再下：按进度文件只补没下完的部分，结果和原文件一样"""
+        data = os.urandom(6 * 1024 * 1024 + 77)
+        sent = []
+        srv = self._range_server(data, delay=lambda a: 0.03, sent=sent)
+        try:
+            path = os.path.join(tempfile.mkdtemp(dir=_TMP), 'r.bin')
+            state = path + '.state'
+            stop = threading.Event()
+
+            def prog(done, total, speed):
+                if done > len(data) // 3:
+                    stop.set()
+            url = f'http://127.0.0.1:{srv.port}/r'
+            with self.assertRaises(fastdl.Cancelled):
+                fastdl.download([url], {}, path, _urlopen, connections=4, state_path=state, on_progress=prog,
+                                is_cancelled=stop.is_set)
+            self.assertTrue(os.path.exists(state))
+            first = sum(sent)
+            sent.clear()
+            fastdl.download([url], {}, path, _urlopen, connections=4, state_path=state)
+            with open(path, 'rb') as f:
+                self.assertEqual(hashlib.sha256(f.read()).hexdigest(), hashlib.sha256(data).hexdigest())
+            self.assertFalse(os.path.exists(state))
+            # 第二次只下了剩下的（加上第一次断开时没写进去的零头），远少于整个文件
+            self.assertLess(sum(sent), len(data) - first // 2)
+        finally:
+            srv.close()
+
+    def test_idle_connections_take_over_slow_part(self):
+        """一段特别慢：别的连接下完自己的就把它劈开接走，整体不被它拖住，内容也不错"""
+        data = os.urandom(8 * 1024 * 1024)
+        slow_from = 6 * 1024 * 1024           # 最后一段（4 条连接时从 6MB 开始）每 64KB 停 0.2 秒
+        srv = self._range_server(data, delay=lambda a: 0.2 if a == slow_from else 0.0)
+        try:
+            path = os.path.join(tempfile.mkdtemp(dir=_TMP), 's.bin')
+            t0 = time.monotonic()
+            d = fastdl.FastDownloader([f'http://127.0.0.1:{srv.port}/s'], {}, path, _urlopen, connections=4)
+            d.run()
+            took = time.monotonic() - t0
+            with open(path, 'rb') as f:
+                self.assertEqual(hashlib.sha256(f.read()).hexdigest(), hashlib.sha256(data).hexdigest())
+            self.assertGreater(d.steals, 0)
+            self.assertLess(took, 6.0)      # 慢的那段单独下要 32 × 0.2 = 6.4 秒
+        finally:
+            srv.close()
+
+
+@unittest.skipUnless(importlib.util.find_spec('yt_dlp'), '没装 yt-dlp（GitHub 上的自动检查只装了 requests）')
+class FastFDTest(unittest.TestCase):
+    """yt-dlp 下载直链格式时换成多连接（app/fastfd.py）"""
+
+    class _S:
+        proxy, cookie_mode, cookie_browser, cookie_file = '', 'none', '', ''
+
+    def _run(self, url, out, conns=4, should_stop=None, hook=None):
+        opts = core.base_options(self._S(), core._Logger())
+        opts.update(outtmpl={'default': os.path.join(out, '%(id)s.%(ext)s')}, noprogress=True,
+                    vd_connections=conns, vd_should_stop=should_stop or (lambda: False),
+                    progress_hooks=[hook] if hook else [])
+        with core.new_ydl(opts) as ydl:
+            ydl.process_ie_result({'id': 'v', 'title': 'v', 'ext': 'mp4', 'format_id': 'f1', 'extractor': 'test',
+                                   'extractor_key': 'Test', 'webpage_url': 'http://x', 'url': url}, download=True)
+        return os.path.join(out, 'v.mp4')
+
+    @staticmethod
+    def _sha(path):
+        with open(path, 'rb') as f:
+            return hashlib.sha256(f.read()).hexdigest()
+
+    def test_direct_format_uses_several_connections(self):
+        data = os.urandom(5 * 1024 * 1024 + 5)
+        srv = FastDownloadTest._range_server(data)
+        try:
+            out = tempfile.mkdtemp(dir=_TMP)
+            path = self._run(f'http://127.0.0.1:{srv.port}/v', out)
+            self.assertEqual(self._sha(path), hashlib.sha256(data).hexdigest())
+            self.assertGreater(srv.count, 3)        # 探测 1 次 + 至少 3 条连接
+            self.assertEqual(sorted(os.listdir(out)), ['v.mp4'])     # 不留 .part / .vdstate
+        finally:
+            srv.close()
+
+    def test_pause_then_resume_only_fetches_the_rest(self):
+        data = os.urandom(6 * 1024 * 1024 + 3)
+        sent = []
+        srv = FastDownloadTest._range_server(data, delay=lambda a: 0.03, sent=sent)
+        try:
+            out = tempfile.mkdtemp(dir=_TMP)
+            url = f'http://127.0.0.1:{srv.port}/v'
+            stop = threading.Event()
+
+            def hook(d):
+                if d.get('status') == 'downloading' and (d.get('downloaded_bytes') or 0) > len(data) // 3:
+                    stop.set()
+            from yt_dlp.utils import DownloadCancelled
+            with self.assertRaises(DownloadCancelled):
+                self._run(url, out, should_stop=stop.is_set, hook=hook)
+            self.assertTrue(os.path.exists(os.path.join(out, 'v.mp4.part.vdstate')))
+            first = sum(sent)
+            sent.clear()
+            # 设置改成 1 条连接也要接着多连接的进度下（不能当成下完了）
+            path = self._run(url, out, conns=1)
+            self.assertEqual(self._sha(path), hashlib.sha256(data).hexdigest())
+            self.assertLess(sum(sent), len(data) - first // 2)
+            self.assertEqual(sorted(os.listdir(out)), ['v.mp4'])
+        finally:
+            srv.close()
+
+    def test_single_connection_part_is_continued(self):
+        """yt-dlp 自己的下载器下了一半的 .part（前面的字节是好的）：多连接接着下剩下的"""
+        data = os.urandom(4 * 1024 * 1024 + 9)
+        sent = []
+        srv = FastDownloadTest._range_server(data, sent=sent)
+        try:
+            out = tempfile.mkdtemp(dir=_TMP)
+            have = 3 * 1024 * 1024
+            with open(os.path.join(out, 'v.mp4.part'), 'wb') as f:
+                f.write(data[:have])
+            path = self._run(f'http://127.0.0.1:{srv.port}/v', out)
+            self.assertEqual(self._sha(path), hashlib.sha256(data).hexdigest())
+            # 没有从头下（本地服务器会把要的整段先塞进网络缓冲区，被劈走的那半段也算进 sent，所以只能这样比）
+            self.assertLess(sum(sent), len(data) - have // 2)
+        finally:
+            srv.close()
+
+    def test_server_ignoring_range_falls_back_to_one_connection(self):
+        data = os.urandom(3 * 1024 * 1024)
+
+        def handle(h, n):         # 探测时假装支持分段，真下载时不管 Range、总是给整个文件
+            if h.headers.get('Range') == 'bytes=0-0':
+                h.send_response(206)
+                h.send_header('Content-Range', f'bytes 0-0/{len(data)}')
+                h.send_header('Content-Length', '1')
+                h.end_headers()
+                h.wfile.write(data[:1])
+                return
+            h.send_response(200)
+            h.send_header('Content-Length', str(len(data)))
+            h.end_headers()
+            h.wfile.write(data)
+        srv = _Server(handle)
+        try:
+            out = tempfile.mkdtemp(dir=_TMP)
+            t0 = time.monotonic()
+            path = self._run(f'http://127.0.0.1:{srv.port}/v', out)
+            self.assertEqual(self._sha(path), hashlib.sha256(data).hexdigest())
+            self.assertLess(time.monotonic() - t0, 5)
+            self.assertEqual(sorted(os.listdir(out)), ['v.mp4'])
+        finally:
+            srv.close()
+
+    def test_expired_url_is_reported_for_reparse_and_keeps_progress(self):
+        """地址过期（403）：不在这里反复重试，马上报「HTTP Error 403」给 core 重新解析；进度文件留着，换了地址接着下"""
+        data = os.urandom(4 * 1024 * 1024)
+        served = [0]
+
+        def handle(h, n):
+            rng = h.headers.get('Range', '')
+            a, b = rng.replace('bytes=', '').split('-')
+            a, b = int(a), min(int(b), len(data) - 1)
+            if a > 0 and served[0] > 1024 * 1024:
+                h.send_response(403)
+                h.send_header('Content-Length', '0')
+                h.end_headers()
+                return
+            h.send_response(206)
+            h.send_header('Content-Range', f'bytes {a}-{b}/{len(data)}')
+            h.send_header('Content-Length', str(b - a + 1))
+            h.end_headers()
+            for i in range(a, min(b + 1, a + 256 * 1024), 64 * 1024):     # 每次最多给 256KB 就断开（逼它重新请求）
+                h.wfile.write(data[i:min(i + 64 * 1024, b + 1)])
+                served[0] += 64 * 1024
+                time.sleep(0.02)
+        srv = _Server(handle)
+        try:
+            out = tempfile.mkdtemp(dir=_TMP)
+            from yt_dlp.utils import DownloadError
+            t0 = time.monotonic()
+            with self.assertRaises(DownloadError) as cm:
+                self._run(f'http://127.0.0.1:{srv.port}/v', out)
+            self.assertIn('HTTP Error 403', str(cm.exception))
+            self.assertLess(time.monotonic() - t0, 15)
+            self.assertTrue(os.path.exists(os.path.join(out, 'v.mp4.part.vdstate')))
+        finally:
+            srv.close()
+
+    def test_subtitles_and_hls_are_not_taken_over(self):
+        from app import fastfd
+        p = {'vd_connections': 8}
+        self.assertTrue(fastfd.eligible({'url': 'https://a/b.mp4', 'format_id': '1', 'protocol': 'https'}, p))
+        self.assertFalse(fastfd.eligible({'url': 'https://a/b.srt', 'protocol': 'https'}, p))
+        self.assertFalse(fastfd.eligible({'url': 'https://a/b.m3u8', 'format_id': '1', 'protocol': 'm3u8_native'}, p))
+        self.assertFalse(fastfd.eligible({'url': 'https://a/b.mp4', 'format_id': '1', 'protocol': 'https'}, {}))
+        self.assertFalse(fastfd.eligible({'url': 'https://a/b.mp4', 'format_id': '1', 'protocol': 'https',
+                                          'fragments': [{}]}, p))
 
 
 class CommentRepliesTest(unittest.TestCase):

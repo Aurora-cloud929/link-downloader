@@ -32,7 +32,10 @@ data class AppRelease(val version: String, val page: String, val download: Strin
 data class QualityOpt(val label: String, val tag: String, val kind: String, val size: Long, val res: Int, val streams: Int)
 data class HistoryHit(val quality: String, val uri: String, val ts: Double)
 data class CollectionInfo(val kind: String, val title: String, val current: Int, val count: Int)
-data class Episode(val index: Int, val url: String, val title: String, val duration: Double)
+/** invalid：B站 收藏夹里已经失效（被删 / 下架）的视频，灰着显示、不能勾 */
+data class Episode(val index: Int, val url: String, val title: String, val duration: Double, val invalid: Boolean = false)
+/** B站 主页 / 我的收藏夹 的一个来源（投稿视频、某个收藏夹、合集…），选集面板顶上可以切换 */
+data class EpisodeSource(val key: String, val label: String, val count: Int)
 data class HistoryRecord(val id: Long, val title: String, val platform: String, val quality: String, val uri: String,
                          val size: Long, val ts: Double, val url: String, val exists: Boolean,
                          val sectionId: Long = -1, val origTitle: String = "")
@@ -63,6 +66,7 @@ class VideoItem(val id: Long, val url: String) {
     var subs by mutableStateOf(listOf<String>())
     var history by mutableStateOf(listOf<HistoryHit>())
     var collection by mutableStateOf<CollectionInfo?>(null)
+    var gallery by mutableStateOf("")              // 图文帖：「17 张图片」（空 = 视频）
     var danmaku by mutableStateOf(false)           // B站 视频有弹幕（可以生成弹幕版）
     var commentCount by mutableStateOf(0)          // B站显示的评论数（可以抓取评论区）
     var outdated by mutableStateOf(false)          // 解析失败，报错像是解析内核过期了
@@ -72,8 +76,13 @@ class VideoItem(val id: Long, val url: String) {
     var autoRes: Int? = null          // 从选集加入且勾了「自动下载」：解析完按这个清晰度下载（0 = 最高）
 }
 
-/** 选集窗口的内容 */
-class EpisodeSheet(val kind: String, val title: String, val current: Int, val episodes: List<Episode>)
+/** 选集窗口的内容。key / sources：B站 主页、收藏夹这类有好几个来源的列表（换来源时 episodes 跟着换） */
+class EpisodeSheet(val kind: String, val title: String, val current: Int, episodes: List<Episode>,
+                   val key: String = "", val sources: List<EpisodeSource> = emptyList(), source: String = "") {
+    var episodes by mutableStateOf(episodes)
+    var source by mutableStateOf(source)
+    var switching by mutableStateOf(false)
+}
 
 /** 导入的某个网站的登录信息：ageDays 导入了几天；expires 最早过期的 cookie（秒，0 未知） */
 data class CookieSite(val site: String, val name: String, val count: Int, val ageDays: Int, val expires: Long) {
@@ -175,6 +184,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var showHdr by mutableStateOf(true)                        // 列出 HDR / 杜比视界版本
         private set
+    var connections by mutableStateOf(8)                       // 直链多连接下载：每个文件的连接数
+        private set
 
     private val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
     private val ids = AtomicLong(1)
@@ -197,6 +208,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         nickname = prefs.getString("nickname", "") ?: ""
         codecPref = prefs.getString("codec_pref", "compat").let { if (it == "quality" || it == "best") it else "compat" }
         showHdr = prefs.getBoolean("show_hdr", true)
+        connections = prefs.getInt("connections", 8).coerceIn(1, 32)
         autoCoreUpdate = prefs.getBoolean("auto_core_update", true)
         coreChannel = if (prefs.getString("core_channel", "stable") == "nightly") "nightly" else "stable"
         showTips = prefs.getBoolean("show_tips", true)
@@ -220,6 +232,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             PyBridge.init(getApplication())      // 第一次启动要解压 Python 运行环境，稍慢
             runCatching { PyBridge.setCodecPref(codecPref) }
             runCatching { PyBridge.setShowHdr(showHdr) }
+            runCatching { PyBridge.setConnections(connections) }
             cloud.start()
             withContext(Dispatchers.Main) { ready = true }
             refreshBili()
@@ -582,6 +595,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         toast(if (on) "之后解析的视频会列出 HDR / 杜比视界版本" else "之后解析的视频只列出普通（SDR）版本")
     }
 
+    fun chooseConnections(n: Int) {
+        connections = n.coerceIn(1, 32)
+        prefs.edit().putInt("connections", connections).apply()
+        viewModelScope.launch(Dispatchers.IO) { awaitReady(); runCatching { PyBridge.setConnections(connections) } }
+    }
+
     fun chooseCodecPref(pref: String) {
         codecPref = pref
         prefs.edit().putString("codec_pref", pref).apply()
@@ -751,11 +770,37 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     val cols = it.removePrefix("#HttpOnly_").split('\t')
                     cols.size == 7 && '.' in cols[0]
                 } >= 2
+                // 种子文件（bencode：d…4:infod…）：交给网盘引擎的 BT
+                val isTorrent = head.startsWith("d") && "4:infod" in head
                 when {
                     isCookies -> importCookies(uri)
+                    isTorrent -> openTorrentFile(uri)
                     head.isNotBlank() -> submit(head)
                     else -> toast("无法读取分享的文件")
                 }
+            }
+        }
+    }
+
+    /** 打开种子文件（.torrent）：复制到 App 缓存目录，把路径交给网盘引擎（引擎认「一整行是种子文件路径」） */
+    fun openTorrentFile(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val dir = java.io.File(app.cacheDir, "torrents").apply { mkdirs() }
+            val name = runCatching {
+                app.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                    if (it.moveToFirst()) it.getString(0) else null
+                }
+            }.getOrNull()?.substringBeforeLast('.')?.let { Storage.safeName(it, 60) } ?: "torrent"
+            val file = java.io.File(dir, "$name-${System.currentTimeMillis() % 100000}.torrent")
+            val ok = runCatching {
+                app.contentResolver.openInputStream(uri)!!.use { input ->
+                    file.outputStream().use { out -> input.copyTo(out) }
+                }
+                file.length() in 1..(32L shl 20)
+            }.getOrDefault(false)
+            withContext(Dispatchers.Main) {
+                if (ok) submit(file.path) else { file.delete(); toast("没能读取这个种子文件") }
             }
         }
     }
@@ -951,6 +996,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 o.optInt("res"), o.optInt("streams", 1))
         }
         item.danmaku = r.optBoolean("danmaku")
+        item.gallery = r.optString("gallery")
         item.commentCount = r.optInt("comment_count")
         item.subs = r.optJSONArray("subs")?.let { a -> List(a.length()) { a.getString(it) } } ?: emptyList()
         item.history = r.optJSONArray("history")?.let { a ->
@@ -1016,11 +1062,47 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun sheetOf(o: JSONObject): EpisodeSheet {
-        val arr = o.getJSONArray("entries")
+        val src = o.optJSONArray("sources")
         return EpisodeSheet(o.optString("kind", "播放列表"), o.optString("title"), o.optInt("current", -1),
-            List(arr.length()) { i -> arr.getJSONObject(i).let {
-                Episode(i, it.getString("url"), it.optString("title"), it.optDouble("duration", 0.0))
-            } })
+            episodesOf(o.getJSONArray("entries")), o.optString("key"),
+            List(src?.length() ?: 0) { i -> src!!.getJSONObject(i).let {
+                EpisodeSource(it.optString("key"), it.optString("label"), it.optInt("count"))
+            } }, o.optString("source"))
+    }
+
+    private fun episodesOf(arr: org.json.JSONArray) = List(arr.length()) { i -> arr.getJSONObject(i).let {
+        Episode(i, it.getString("url"), it.optString("title"), it.optDouble("duration", 0.0), it.optBoolean("invalid"))
+    } }
+
+    /** 选集面板里换来源（B站 主页的投稿 / 合集 / 收藏夹，我的收藏夹里的各个收藏夹） */
+    fun switchSource(sheet: EpisodeSheet, key: String) {
+        if (sheet.switching || key == sheet.source || sheet.key.isEmpty()) return
+        sheet.switching = true
+        viewModelScope.launch(Dispatchers.IO) {
+            val r = runCatching { PyBridge.collectionSwitch(sheet.key, key) }.getOrElse { JSONObject().put("error", it.message) }
+            withContext(Dispatchers.Main) {
+                sheet.switching = false
+                if (r.has("error")) { toast("读取列表失败：${r.optString("error")}"); return@withContext }
+                sheet.episodes = episodesOf(r.optJSONArray("entries") ?: org.json.JSONArray())
+                sheet.source = key
+            }
+        }
+    }
+
+    /** 我的 B站 收藏夹：自己的全部收藏夹（含私密）、收藏的合集、稍后再看 */
+    fun openBiliFavorites() {
+        if (loadingEpisodes) return
+        loadingEpisodes = true
+        toast("正在读取 B站 收藏夹…")
+        viewModelScope.launch(Dispatchers.IO) {
+            awaitReady()
+            val r = runCatching { PyBridge.biliFavorites() }.getOrElse { JSONObject().put("error", it.message) }
+            withContext(Dispatchers.Main) {
+                loadingEpisodes = false
+                val p = r.optJSONObject("playlist")
+                if (p == null) toast("读取收藏夹失败：${r.optString("error")}") else episodeSheet = sheetOf(p)
+            }
+        }
     }
 
     fun addEpisodes(selected: List<Episode>, autoDownload: Boolean, res: Int) {

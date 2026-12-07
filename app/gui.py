@@ -730,6 +730,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.task_row = {}          # task.id -> 解析结果 token
         # 启动时剪贴板里已有的内容一律不理会，只提示之后新复制的链接
         self._last_clip = QGuiApplication.clipboard().text()
+        self.setAcceptDrops(True)       # 把 .torrent 文件拖进窗口就打开
         self._clip_urls = []
         self._pending_cover_saves = {}   # url -> [(title, dir)]
         self.bili_account = None
@@ -1500,6 +1501,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         a.setShortcut(QKeySequence('Ctrl+,'))
         a.setShortcutVisibleInContextMenu(True)
         if logged:
+            m.addAction(icons.icon('star', c('text2')), '我的 B站 收藏夹…', self._bili_favorites)
             m.addAction(icons.icon('tv', c('text2')), '重新扫码登录 B站', lambda: self._bili_login(True))
             m.addAction(icons.icon('log_out', c('text2')), '退出 B站登录', self._bili_logout)
         else:
@@ -1516,6 +1518,29 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         m.addAction(icons.icon('log_out', c('text2')), '退出程序', self._quit)
         hint = m.sizeHint()
         m.exec(self.account.mapToGlobal(QPoint(0, -hint.height() - 6)))
+
+    def _bili_favorites(self):
+        """头像菜单「我的 B站 收藏夹」：列出自己的收藏夹（含私密）、收藏的合集、稍后再看，勾选后批量解析下载"""
+        if getattr(self, '_fav_loading', False):
+            return
+        self._fav_loading = True
+        self.notify('正在读取你的 B站 收藏夹…')
+
+        def work():
+            from . import bili_lists
+            try:
+                col, err = bili_lists.my_collection(self.settings.proxy), ''
+            except Exception as e:  # noqa: BLE001
+                col, err = None, str(e)
+
+            def done():
+                self._fav_loading = False
+                if err:
+                    self.notify(f'读取收藏夹失败：{err}', 'error')
+                else:
+                    self._choose_episodes(col)
+            self.bridge.ui_call.emit(done)
+        threading.Thread(target=work, daemon=True).start()
 
     def _change_avatar(self):
         if avatar.change(self):
@@ -1632,7 +1657,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         bv.setSpacing(4)
         self.clip_bar = self._build_clip_bar()
         bv.addWidget(self.clip_bar)
-        self.composer = Composer('粘贴视频、网盘或 Telegram 链接…')
+        self.composer = Composer('粘贴视频、网盘、磁力或 Telegram 链接…')
         self.composer.submitted.connect(self._parse_input)
         self.composer.plus.setToolTip('粘贴、从文件导入链接…')
         self.composer.plus.clicked.connect(self._plus_menu)
@@ -1784,6 +1809,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         m = ui.popup_menu(self)
         m.addAction(icons.icon('clipboard', c('text2')), '粘贴剪贴板里的链接并解析', self._paste_and_parse)
         m.addAction(icons.icon('file_text', c('text2')), '从文本文件导入链接…', self._import_links)
+        m.addAction(icons.icon('magnet', c('text2')), '打开种子文件（.torrent）…', self._open_torrent_files)
         m.addAction(icons.icon('globe', c('text2')), '从网页里找视频…', lambda: self.sniff_prompt())
         m.addAction(icons.icon('brand_telegram', c('text2')), '我加入的 Telegram 频道和群组…', self.tg_pick_channel)
         m.addSeparator()
@@ -1985,7 +2011,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         返回 (新加入的个数, 识别到的个数)；一个链接都没有时返回 None。"""
         shares = self.pan.detect(text) if pan.has_pan_link(text) else []
         tg_links = self.tg_detect(text)
-        urls = [u for u in core.extract_urls(text) if not pan.is_pan_url(u) and not is_tg_url(u)]
+        urls = [u for u in core.extract_urls(pan.without_magnets(text)) if not pan.is_pan_url(u) and not is_tg_url(u)]
         if not urls and not shares and not tg_links:
             if (pan.has_pan_link(text) or any(is_tg_url(u) for u in core.extract_urls(text))) and not self.pan.alive:
                 self.notify(f'没法解析这个链接：{self.pan.error or "解析组件还没启动好，请稍后再试"}', 'error')
@@ -2035,6 +2061,50 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             self.notify('文件里没有找到链接', 'error')
             return
         self._notify_submitted(res)
+
+    def _open_torrent_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, '打开种子文件', '', '种子文件 (*.torrent);;所有文件 (*)')
+        if paths:
+            self._submit_torrent_files(paths)
+
+    def _submit_torrent_files(self, paths):
+        """本地的 .torrent 文件交给网盘引擎（引擎认「一整行是种子文件路径」）"""
+        res = self._submit_text('\n'.join(os.path.normpath(p) for p in paths))
+        if res is None or not res[1]:
+            self.notify('没能打开种子文件' + ('' if self.pan.alive else f'：{self.pan.error or "解析组件还没启动好"}'),
+                        'error')
+            return
+        self._notify_submitted(res)
+
+    # 把 .torrent 文件拖进窗口：直接打开
+    @staticmethod
+    def _dropped_torrents(event):
+        md = event.mimeData()
+        if not md.hasUrls():
+            return []
+        return [u.toLocalFile() for u in md.urls()
+                if u.isLocalFile() and u.toLocalFile().lower().endswith('.torrent')]
+
+    def dragEnterEvent(self, e):
+        if self._dropped_torrents(e):
+            e.acceptProposedAction()
+        else:
+            super().dragEnterEvent(e)
+
+    def dragMoveEvent(self, e):
+        if self._dropped_torrents(e):
+            e.acceptProposedAction()
+        else:
+            super().dragMoveEvent(e)
+
+    def dropEvent(self, e):
+        paths = self._dropped_torrents(e)
+        if not paths:
+            super().dropEvent(e)
+            return
+        e.acceptProposedAction()
+        self._go('parse')
+        self._submit_torrent_files(paths)
 
     def _parse_input(self):
         res = self._submit_text(self.composer.text())
@@ -2143,6 +2213,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         best = next((o.tag for o in video.options if o.kind == 'video'), '')
         self._record_parse(VIDEO, video_key(video.info), video.title, video.platform, video.uploader,
                            video.info.get('webpage_url') or row.url,
+                           core.gallery_summary(video.info) if core.is_gallery(video.info) else
                            ' · '.join(x for x in (fmt_duration(video.duration), f'最高 {best}' if best else '') if x))
         if row.cover_url:
             self.thumbs.request(row.cover_url, video.info.get('webpage_url') or row.url)
@@ -2182,7 +2253,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._choose_episodes(col)
 
     def _choose_episodes(self, col):
-        dlg = EpisodeDialog(col, {r.url for r in self.rows.values()}, self)
+        loader = None
+        if col.get('sources'):          # B站 主页 / 我的收藏夹：选集窗口里可以换列表
+            from . import bili_lists
+            loader = lambda c, key: bili_lists.switch(c, key, self.settings.proxy)   # noqa: E731
+        dlg = EpisodeDialog(col, {r.url for r in self.rows.values()}, self, loader=loader)
         if not dlg.exec() or not dlg.selected:
             return
         n = self._submit_urls([e['url'] for e in dlg.selected], auto_download=dlg.auto_download, from_collection=True)
@@ -2295,8 +2370,15 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                               '点击选择要下载哪几个')
                 cb.clicked.connect(lambda: self._open_collection(token))
                 line.addWidget(cb)
+            gallery = core.is_gallery(v.info)
+            if gallery:
+                t = label('图文', 'tagInfo')
+                t.setToolTip('图片帖：下载时所有图片存进一个以标题命名的文件夹' +
+                             ('（实况图的视频和图片同名，放在一起）' if '实况' in core.gallery_summary(v.info) else ''))
+                line.addWidget(t)
             best = next((o.tag for o in v.options if o.kind == 'video'), '')
-            meta_txt = ' · '.join(x for x in (v.uploader, fmt_duration(v.duration), f'最高 {best}' if best else '') if x)
+            meta_txt = ' · '.join(x for x in (v.uploader, core.gallery_summary(v.info) if gallery else
+                                              fmt_duration(v.duration), f'最高 {best}' if best else '') if x)
             line.addWidget(ElidedLabel(meta_txt, 'meta'), 1)
             col.addLayout(line)
             col.addStretch(1)
@@ -2333,6 +2415,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             for icon, tip, slot in (('scissors', '只下载其中一段（输入起止时间）', lambda: self._download_section(token)),
                                     ('image', '保存封面到下载目录', lambda: self._save_cover(token)),
                                     ('more', '更多', None)):
+                if gallery and icon != 'more':
+                    continue            # 图文没有「片段」；封面就是第一张图，下载时一起存
                 b = IconButton(icon, tip, size=34, icon_size=18)
                 if slot:
                     b.clicked.connect(slot)
@@ -3385,9 +3469,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         m = ui.popup_menu(self)
         ic = lambda name: icons.icon(name, c('text2'))   # noqa: E731
         if row.state == 'ok':
+            gallery = core.is_gallery(row.video.info)
             m.addAction(ic('download'), '下载', lambda: self._download_row(token))
-            m.addAction(ic('scissors'), '下载片段…', lambda: self._download_section(token))
-            if row.cover_url:
+            if not gallery:
+                m.addAction(ic('scissors'), '下载片段…', lambda: self._download_section(token))
+            if row.cover_url and not gallery:
                 m.addAction(ic('image'), '保存封面', lambda: self._save_cover(token))
                 if self.thumbs.has_raw(row.cover_url):
                     m.addAction(ic('search'), '预览封面', lambda: self._preview_cover(token))
@@ -3665,7 +3751,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             return
         self._last_clip = text
         known = {r.url for r in self.rows.values()}
-        urls = [u for u in core.extract_urls(text) if u not in known]
+        urls = [u for u in core.extract_urls(pan.without_magnets(text)) + pan.magnet_links(text) if u not in known]
         if not urls:
             return
         self._clip_urls, self._clip_text = urls, text

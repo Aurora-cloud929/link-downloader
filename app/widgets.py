@@ -34,6 +34,8 @@ class ElidedLabel(QLabel):
     def set_full_text(self, text, tooltip=None):
         text = text or ''
         tip = tooltip if tooltip is not None else text
+        if '\n' in text or '\r' in text:
+            text = ' '.join(text.split())       # 单行显示：带换行的文字（抖音文案）会把卡片撑高、排版错乱
         if text == self._full and tip == self.toolTip():      # 没变就不动（状态栏每秒会设好几次同样的文字）
             return
         self._full = text

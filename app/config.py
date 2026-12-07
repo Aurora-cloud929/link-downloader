@@ -135,6 +135,7 @@ class Settings:
     download_dir: str = DEFAULT_DOWNLOAD_DIR
     max_concurrent: int = 3
     fragment_threads: int = 4
+    connections: int = 8          # 直链格式每个文件同时用几条连接（多连接下载，1 = 不用）
     filename_template: str = 'title_quality'
     codec_preference: str = 'compat'
     proxy: str = ''               # 空 = 跟随系统代理
@@ -207,6 +208,7 @@ class Settings:
             s.theme = 'system'
         s.max_concurrent = min(max(int(s.max_concurrent or 3), 1), 10)
         s.fragment_threads = min(max(int(s.fragment_threads or 4), 1), 16)
+        s.connections = min(max(int(s.connections or 8), 1), 32)
         return s
 
     def save(self):

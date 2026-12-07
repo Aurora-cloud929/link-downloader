@@ -71,6 +71,7 @@ type Task struct {
 	Status      Status          `json:"status"`
 	Error       string          `json:"error,omitempty"`
 	Conns       int             `json:"conns,omitempty"`
+	Files       int             `json:"files,omitempty"` // 一个任务里有几个文件（BT 种子里勾选的那些）；0 表示就是一个文件
 	AutoRetries int             `json:"autoRetries,omitempty"`
 	RetryAt     int64           `json:"retryAt,omitempty"`
 	CreatedAt   int64           `json:"createdAt"`
@@ -97,8 +98,9 @@ type TaskView struct {
 	Conns      int    `json:"conns"` // 正在传输的连接数
 	CreatedAt  int64  `json:"createdAt"`
 	FinishedAt int64  `json:"finishedAt"`
-	RetryAt    int64  `json:"retryAt"`  // 自动重试的时间（毫秒时间戳），0 表示不会自动重试
-	Verified   string `json:"verified"` // 校验通过时的校验方式（如 “MD5”），空表示没有校验
+	RetryAt    int64  `json:"retryAt"`         // 自动重试的时间（毫秒时间戳），0 表示不会自动重试
+	Verified   string `json:"verified"`        // 校验通过时的校验方式（如 “MD5”），空表示没有校验
+	Files      int    `json:"files,omitempty"` // 任务里的文件数（BT 种子），0 表示一个文件
 }
 
 // ProgressItem 是一个运行中任务的实时进度。
@@ -128,4 +130,5 @@ type AddRequest struct {
 	SaveDir   string          // 保存目录，空表示用默认下载目录
 	Size      int64           // 已知的文件大小，未知传 -1
 	Conns     int             // 连接数，0 表示用默认设置
+	Files     int             // 任务里的文件数（BT 种子把勾选的文件合成一个任务），0 表示一个文件
 }

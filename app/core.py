@@ -65,7 +65,8 @@ def extract_urls(text):
 PLATFORM_NAMES = {
     'Youtube': 'YouTube', 'YoutubeTab': 'YouTube', 'BiliBili': 'B站', 'BilibiliBangumi': 'B站番剧',
     'BiliBiliPlayer': 'B站', 'BilibiliSpaceVideo': 'B站', 'Twitter': 'X', 'TwitterBroadcast': 'X',
-    'TikTok': 'TikTok', 'DouyinShare': '抖音', 'Douyin': '抖音', 'KuaishouShare': '快手',
+    'TikTok': 'TikTok', 'TikTokPhoto': 'TikTok', 'DouyinShare': '抖音', 'Douyin': '抖音', 'KuaishouShare': '快手',
+    'XiaoHongShuNote': '小红书',
     'Instagram': 'Instagram', 'Weibo': '微博', 'WeiboVideo': '微博', 'XiaoHongShu': '小红书',
     'Vimeo': 'Vimeo', 'Facebook': 'Facebook', 'Reddit': 'Reddit', 'Twitch': 'Twitch',
     'Ixigua': '西瓜视频', 'Youku': '优酷', 'IqiyiIE': '爱奇艺', 'Generic': '网页',
@@ -625,9 +626,51 @@ def _res_name(res):
     return '8K' if res >= 4320 else '4K' if res >= 2160 else '2K' if res >= 1440 else f'{res}P'
 
 
+GALLERY_TAG = '图文'
+
+
+def is_gallery(info):
+    """图文帖（见 extractors.gallery_info）"""
+    return bool((info or {}).get('vd_gallery'))
+
+
+def gallery_summary(info):
+    """卡片 / 解析记录上的一句话：「17 张图片」「4 张图片 · 2 段实况」"""
+    imgs = (info or {}).get('vd_gallery') or []
+    lives = sum(1 for i in imgs if i.get('live'))
+    return f'{len(imgs)} 张图片' + (f' · {lives} 段实况' if lives else '')
+
+
+def gallery_options(info, codec_pref='compat', merge_audio=None, hdr=True):
+    """图文帖的选项：有实况图时「图片 + 实况视频」排第一（帖子里的东西全要），再是「只要图片」；
+    背景音乐是普通的音频格式，照常列在后面。"""
+    imgs = info.get('vd_gallery') or []
+    n = len(imgs)
+    exts = [(i.get('ext') or 'jpg').upper() for i in imgs]
+    ext = max(set(exts), key=exts.count) if exts else 'JPG'
+    big = max(imgs, key=lambda i: (i.get('width') or 0) * (i.get('height') or 0)) if imgs else {}
+    dim = f'{big["width"]}×{big["height"]}' if big.get('width') and big.get('height') else ''
+    lives = sum(1 for i in imgs if i.get('live'))
+    pics = f'全部 {n} 张图片' if n > 1 else '图片'
+    opts = []
+    if lives:
+        opts.append(QualityOption(label=' · '.join(x for x in (f'{pics} + {lives} 段实况视频', ext) if x),
+                                  tag=GALLERY_TAG, format='gallery+live', kind='gallery', streams=[('gallery', 0)]))
+    opts.append(QualityOption(label=' · '.join(x for x in (pics + ('（不要实况视频）' if lives else ''), ext,
+                                                          (f'最大 {dim}' if n > 1 else dim) if dim else '') if x),
+                              tag=GALLERY_TAG, format='gallery', kind='gallery', streams=[('gallery', 0)]))
+    rest = [f for f in info.get('formats') or [] if f.get('format_id') != 'gallery']
+    if rest:
+        more = build_options({**info, 'formats': rest, 'vd_gallery': None}, codec_pref, merge_audio, hdr)
+        opts += [o for o in more if o.kind == 'audio']
+    return opts
+
+
 def build_options(info, codec_pref='compat', merge_audio=None, hdr=True):
     """merge_audio：限制哪些音轨可以和视频合并（手机版：MP4 只能配 AAC）；所有音轨仍会列在「仅音频」里。
     hdr=False：不列 HDR / 杜比视界版本（设置里关掉「解析 HDR 版本」）。"""
+    if info.get('vd_gallery'):
+        return gallery_options(info, codec_pref, merge_audio, hdr)
     formats = info.get('formats') or ([info] if info.get('url') else [])
     duration = info.get('duration')
     rank = _CODEC_RANK.get(codec_pref, _CODEC_RANK['compat'])
@@ -840,6 +883,8 @@ class Parser:
         settings = self.get_settings()
         logger = _Logger(self.log)
         extra = extra or {}
+        if not extra and self._bili_list(url, settings, on_expand, on_error, on_status):
+            return
         ensure_js_runtime(url, settings, (lambda text: on_status(url, text)) if on_status else None, self.log)
         site_cookies_fresh(url, self.log)       # 用内置浏览器登录过这个网站：Cookie 有一阵没读了就先刷新
         opts = base_options(settings, logger)
@@ -901,6 +946,31 @@ class Parser:
         if probe:      # 从选集里加入的视频不用再查一遍所属合集
             video.collection = collection.probe(info, url, lambda u: self._flat(u, settings))
         on_result(url, video)
+
+    def _bili_list(self, url, settings, on_expand, on_error, on_status=None):
+        """B站 UP 主主页 / 收藏夹 / 合集 / 系列 / 稍后再看：自己读列表、弹选集窗口（yt-dlp 的这几个提取器慢、
+        容易被风控，也看不到私密收藏夹）。返回 True 表示这个链接已经处理了。"""
+        if on_expand is None or 'bilibili.com' not in url and 'b23.tv' not in url and 'bili2233.cn' not in url:
+            return False
+        from . import bili_lists
+        m = bili_lists.match(url)
+        if m is None and bili_lists.is_short(url):
+            m = bili_lists.match(bili_lists.resolve_short(url, settings.proxy))
+        if m is None:
+            return False
+        if on_status:
+            on_status(url, '正在读取 B站 列表…')
+        try:
+            col = bili_lists.collection(m, settings.proxy)
+        except Exception as e:  # noqa: BLE001
+            self.log('warning', f'读取 B站 列表失败 {url}：{e}')
+            on_error(url, f'读取 B站 列表失败：{e}', str(e))
+            return True
+        if not col.get('entries') and len(col.get('sources') or []) <= 1:
+            on_error(url, '这个列表是空的（或者全是音频 / 课程，不是视频）', '')
+            return True
+        on_expand(url, col)
+        return True
 
     @staticmethod
     def _flat(url, settings):
@@ -1023,6 +1093,128 @@ def _final_ext(task):
     return (fmt.get('ext') or '').lower()
 
 
+class _Stopped(Exception):
+    """图文下载中途被暂停 / 取消"""
+
+
+def gallery_files(info, with_live=True):
+    """图文要下载的文件：[(第几张, [地址, 备用地址…], 请求头, 扩展名, 是不是实况视频)]"""
+    out = []
+    for i, img in enumerate((info or {}).get('vd_gallery') or [], 1):
+        headers = img.get('http_headers') or info.get('http_headers') or {}
+        out.append((i, [img['url'], *(img.get('alt_urls') or [])], headers, img.get('ext') or 'jpg', False))
+        live = img.get('live') or {}
+        if with_live and live.get('url'):
+            out.append((i, [live['url'], *(live.get('alt_urls') or [])], live.get('http_headers') or headers,
+                        live.get('ext') or 'mp4', True))
+    return out
+
+
+def gallery_paths(ydl, info, title, outtmpl, jobs):
+    """图文的保存位置。返回 (每个文件的路径, 任务的「文件」)：
+    只有一张图（没有实况）→ 和视频一样按文件名模板存成一个文件；
+    多张 → 按文件名模板建一个文件夹，里面是「标题_01.jpg」「标题_01.mp4」（实况视频和它那张图同名）"""
+    from yt_dlp.utils import sanitize_filename
+    base = ydl.prepare_filename({**info, 'ext': 'jpg'}, outtmpl=outtmpl)
+    base = base[:-4] if base.lower().endswith('.jpg') else os.path.splitext(base)[0]
+    if len(jobs) == 1:
+        path = f'{base}.{jobs[0][3]}'
+        return [path], path
+    count = len((info or {}).get('vd_gallery') or []) or len(jobs)
+    width = max(2, len(str(count)))
+    short = sanitize_filename(title or info.get('id') or 'image')[:40].strip(' .') or 'image'
+    return [os.path.join(base, f'{short}_{i:0{width}d}.{ext}') for i, _u, _h, ext, _live in jobs], base
+
+
+IMAGE_EXTS = ('jpg', 'png', 'webp', 'gif', 'heic', 'avif', 'jpeg')
+VIDEO_EXTS = ('mp4', 'mov', 'webm')
+
+
+def sniff_ext(head):
+    """按文件开头的几个字节认出真正的格式（网站给的扩展名常常不对：小红书原图可能是 HEIC / PNG）。认不出返回 ''"""
+    if head[:3] == b'\xff\xd8\xff':
+        return 'jpg'
+    if head[:8] == b'\x89PNG\r\n\x1a\n':
+        return 'png'
+    if head[:4] == b'GIF8':
+        return 'gif'
+    if head[:4] == b'RIFF' and head[8:12] == b'WEBP':
+        return 'webp'
+    if head[4:8] == b'ftyp':
+        brand = head[8:12]
+        if brand in (b'heic', b'heix', b'hevc', b'heim', b'heis', b'mif1', b'msf1'):
+            return 'heic'
+        if brand in (b'avif', b'avis'):
+            return 'avif'
+        if brand == b'qt  ':
+            return 'mov'
+        return 'mp4'
+    if head[:4] == b'\x1a\x45\xdf\xa3':
+        return 'webm'
+    return ''
+
+
+def existing_variant(path, video=False):
+    """同名但扩展名可能被纠正过的已下载文件（续传时判断这张图下过没有）"""
+    stem = os.path.splitext(path)[0]
+    for ext in (os.path.splitext(path)[1].lstrip('.'), *(VIDEO_EXTS if video else IMAGE_EXTS)):
+        p = f'{stem}.{ext}'
+        if ext and _file_size(p) > 0:
+            return p
+    return ''
+
+
+def fetch_file(ydl, urls, headers, dest, on_bytes=None, should_stop=None, chunk=256 * 1024):
+    """下载一个小文件（图片 / 实况视频）：先写 dest.part，下完改名。地址依次试，网站返回网页（不是图片 / 视频）也算失败。
+    扩展名和文件真实格式不符时按真实格式改名。on_bytes(增加的字节数)：失败时会把这个地址已经报过的字节数减回去。
+    返回 (文件大小, 最终路径)。"""
+    from yt_dlp.networking import Request
+    tmp = dest + '.part'
+    clean = {k: v for k, v in (headers or {}).items() if k.lower() not in ('cookie', 'range')}
+    last = None
+    for url in urls:
+        n = 0
+        try:
+            resp = ydl.urlopen(Request(url, headers=clean))
+            try:
+                ctype = (resp.headers.get('Content-Type') or '').lower()
+                if 'text/html' in ctype or 'application/json' in ctype:
+                    raise OSError(f'网站返回的不是文件（{ctype}）')
+                with open(tmp, 'wb') as f:
+                    while True:
+                        if should_stop and should_stop():
+                            raise _Stopped()
+                        block = resp.read(chunk)
+                        if not block:
+                            break
+                        f.write(block)
+                        n += len(block)
+                        if on_bytes:
+                            on_bytes(len(block))
+            finally:
+                resp.close()
+            if not n:
+                raise OSError('下载到的文件是空的')
+            with open(tmp, 'rb') as f:
+                real = sniff_ext(f.read(16))
+            cur = os.path.splitext(dest)[1].lstrip('.').lower().replace('jpeg', 'jpg')
+            if real and real != cur:
+                dest = f'{os.path.splitext(dest)[0]}.{real}'
+            os.replace(tmp, dest)
+            return n, dest
+        except _Stopped:
+            raise
+        except Exception as e:  # noqa: BLE001 - 换下一个地址
+            last = e
+            if n and on_bytes:
+                on_bytes(-n)
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    raise last or OSError('没有下载地址')
+
+
 class DownloadManager:
     def __init__(self, get_settings, on_update, log):
         self.get_settings = get_settings
@@ -1102,10 +1294,9 @@ class DownloadManager:
             self._schedule()
 
     # 实际下载 ----------------------------------------------------------
-    def _build_opts(self, task, logger):
-        s = self.get_settings()
-        opts = base_options(s, logger)
-        os.makedirs(task.out_dir, exist_ok=True)
+    @staticmethod
+    def _outtmpl(task, s):
+        """输出文件名模板（完整路径，yt-dlp 格式）：下载目录 [/平台[/作者]]/文件名模板"""
         tmpl = FILENAME_TEMPLATES[s.filename_template][1].replace('{quality}', task.tag.replace('%', '%%'))
         # 自动分文件夹：平台名是我们自己的中文名，作者交给 yt-dlp 模板（会自动去掉非法字符）
         platform_dir = re.sub(r'[\\/:*?"<>|]+', ' ', task.video.platform or '其它').strip().replace('%', '%%')
@@ -1113,10 +1304,18 @@ class DownloadManager:
             tmpl = os.path.join(platform_dir, tmpl)
         elif s.subfolder == 'platform_uploader':
             tmpl = os.path.join(platform_dir, '%(uploader,channel,creator|未知作者).40s', tmpl)
+        return os.path.join(task.out_dir, tmpl)
+
+    def _build_opts(self, task, logger):
+        s = self.get_settings()
+        opts = base_options(s, logger)
+        os.makedirs(task.out_dir, exist_ok=True)
         opts.update({
             'format': task.option.format,
-            'outtmpl': {'default': os.path.join(task.out_dir, tmpl)},
+            'outtmpl': {'default': self._outtmpl(task, s)},
             'concurrent_fragment_downloads': s.fragment_threads,
+            'vd_connections': s.connections,                # 直链格式多连接下载（见 fastfd.py）
+            'vd_should_stop': lambda: bool(task._stop),     # 多连接下载时暂停 / 取消马上生效
             'continuedl': True,
             'progress_hooks': [lambda d: self._on_progress(task, d)],
             'postprocessor_hooks': [lambda d: self._on_postprocess(task, d)],
@@ -1157,6 +1356,8 @@ class DownloadManager:
     def _download(self, task):
         task.stage, task.error, task._stream_progress = '', '', {}
         task.speed, task.eta = 0, None
+        if task.option.kind == 'gallery':
+            return self._download_gallery(task)
         logger = _Logger(self.log, f'[任务{task.id}] ', _stream_ids(task.option))
         info = task.video.info
         y = yt()
@@ -1237,6 +1438,114 @@ class DownloadManager:
         else:
             task.status = PAUSED
         task.speed, task.eta = 0, None
+
+    GALLERY_WORKERS = 4
+
+    def _download_gallery(self, task):
+        """图文：几张图同时下（不经过 yt-dlp 的格式选择），存进以标题命名的文件夹（只有一张图时直接存成一个文件）。
+        已经下好的跳过：暂停后继续 = 接着下还没下的；取消 = 删掉这次下的。"""
+        info = task.video.info
+        s = self.get_settings()
+        logger = _Logger(self.log, f'[任务{task.id}] ')
+        jobs = gallery_files(info, task.option.format == 'gallery+live')
+        if not jobs:
+            task.status, task.error, task.error_raw = FAILED, '这个图文里没有找到图片', ''
+            return
+        site_cookies_fresh(info.get('webpage_url') or task.video.url, self.log)
+        lock = threading.Lock()
+        got = {'bytes': 0, 'done': 0, 'new': 0, 'last': 0.0}
+        created, errors, pending = [], [], []
+        t0 = time.monotonic()
+        try:
+            with new_ydl(base_options(s, logger)) as ydl:
+                paths, target = gallery_paths(ydl, info, task.video.title, self._outtmpl(task, s), jobs)
+                task._expected_name = target
+                for job, path in zip(jobs, paths):
+                    have = '' if task.overwrite else existing_variant(path, video=job[4])
+                    if have:
+                        got['bytes'] += _file_size(have)
+                        got['done'] += 1
+                    else:
+                        pending.append((job, path))
+                os.makedirs(os.path.dirname(paths[0]), exist_ok=True)
+
+                def report(force=False):
+                    now = time.monotonic()
+                    if not force and now - got['last'] < 0.25:
+                        return
+                    got['last'] = now
+                    n = len(jobs)
+                    task.progress = got['done'] / n
+                    task.downloaded = got['bytes']
+                    task.total = int(got['bytes'] * n / got['done']) if got['done'] else 0
+                    task.speed = int(got['new'] / max(now - t0, 0.5))
+                    task.stage = f'{got["done"]}/{n} 个文件'
+                    self.on_update(task)
+
+                def on_bytes(k):
+                    with lock:
+                        got['bytes'] += k
+                        got['new'] += k
+                    report()
+
+                def one(job, path):
+                    _i, urls, headers, _ext, _live = job
+                    _n, final = fetch_file(ydl, urls, headers, path, on_bytes, lambda: bool(task._stop))
+                    with lock:
+                        got['done'] += 1
+                        created.append(final)
+                    report()
+
+                report(force=True)
+                if pending:
+                    with ThreadPoolExecutor(max_workers=self.GALLERY_WORKERS, thread_name_prefix=f'gal-{task.id}') as pool:
+                        futures = [pool.submit(one, job, path) for job, path in pending]
+                        for fut in futures:
+                            try:
+                                fut.result()
+                            except _Stopped:
+                                pass
+                            except Exception as e:  # noqa: BLE001 - 一张失败不影响别的，最后一起报
+                                errors.append(e)
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+        task.speed, task.eta = 0, None
+        if task._stop:
+            for _job, p in pending:         # 下了一半的那几张（图片小，下次从头下）
+                try:
+                    os.remove(p + '.part')
+                except OSError:
+                    pass
+            if task._stop == 'cancel':
+                for p in created:           # 取消：这次下的删掉，文件夹空了也删掉
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+                if task._expected_name and os.path.isdir(task._expected_name):
+                    try:
+                        os.rmdir(task._expected_name)
+                    except OSError:
+                        pass
+                task.status = CANCELED
+            else:
+                task.status = PAUSED
+            return
+        if errors:
+            msg, raw = friendly_error(errors[0])
+            task.status = FAILED
+            task.error = f'{len(errors)} 个文件下载失败：{msg}（点重试会接着下没下好的）' if got['done'] else msg
+            task.error_raw = raw
+            self.log('warning', f'[任务{task.id}] 图文有 {len(errors)} 个文件下载失败：{raw[:200]}')
+            return
+        task.filepath = task._expected_name
+        if len(jobs) == 1:      # 只有一个文件：扩展名可能按真实格式改过
+            task.filepath = (created[0] if created else existing_variant(task.filepath, video=jobs[0][4])) \
+                or task.filepath
+        task.progress, task.stage = 1.0, ''
+        task.downloaded = task.total = got['bytes']
+        task.status = DONE if got['new'] or not got['done'] else EXISTS
+        self.log('info', f'[任务{task.id}] 图文已保存 {len(jobs)} 个文件 → {task.filepath}')
 
     def _reparse(self, task, old, logger):
         """直链过期：用原网址重新解析，换上新的下载地址。标题、作者、ID 这些沿用原来的（见 _IDENTITY_KEYS）：
@@ -1481,7 +1790,8 @@ class DownloadManager:
         if not base:
             return
         esc = glob.escape(base)
-        for pattern in (esc + '*.part', esc + '*.part-Frag*', esc + '*.ytdl', esc + '.f*.*', esc + '.temp.*'):
+        for pattern in (esc + '*.part', esc + '*.part-Frag*', esc + '*.ytdl', esc + '.f*.*', esc + '.temp.*',
+                        esc + '*.part.vdstate*'):
             for p in glob.glob(pattern):
                 try:
                     os.remove(p)
@@ -1496,7 +1806,7 @@ class DownloadManager:
             return
         esc = glob.escape(base)
         # 旧名字后面紧跟「.」：「标题 2.mp4.part」这类别的视频的临时文件不会被当成这个任务的
-        patterns = [esc + '.*.part', esc + '.*.part-Frag*', esc + '.*.ytdl', esc + '.temp.*']
+        patterns = [esc + '.*.part', esc + '.*.part-Frag*', esc + '.*.ytdl', esc + '.temp.*', esc + '.*.part.vdstate*']
         patterns += [esc + '.f' + glob.escape(fid) + '.*' for fid in set(_stream_ids(task.option))]
         removed = 0
         for pattern in patterns:

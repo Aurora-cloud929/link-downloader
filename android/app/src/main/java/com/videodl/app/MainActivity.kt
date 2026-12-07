@@ -27,8 +27,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -37,7 +37,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -94,8 +93,14 @@ class MainActivity : ComponentActivity() {
         handleShare(intent)
     }
 
-    /** 在抖音 / B站、网盘等 App 里「分享 → 链接解析下载器」：直接开始解析。 */
+    /** 在抖音 / B站、网盘等 App 里「分享 → 链接解析下载器」：直接开始解析。
+     *  点网页里的磁力链接、在文件管理里点种子文件（选本应用打开）：交给 BT 下载。 */
     private fun handleShare(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_VIEW) {
+            val data = intent.data ?: return
+            if (data.scheme.equals("magnet", ignoreCase = true)) vm.submit(data.toString()) else vm.openTorrentFile(data)
+            return
+        }
         if (intent?.action == Intent.ACTION_SEND) {
             val stream = androidx.core.content.IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
             val text = intent.getStringExtra(Intent.EXTRA_TEXT)
@@ -419,7 +424,8 @@ private fun ResultList(vm: MainViewModel) {
                 Column(Modifier.weight(1f)) {
                     Text("解析结果", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = P.text)
                     Text(listOfNotNull(if (vm.items.isNotEmpty()) "$ok / ${vm.items.size} 个视频" else null,
-                        if (shares.isNotEmpty()) "${shares.size} 个网盘分享" else null,
+                        shares.count { it.provider != "torrent" }.let { n -> if (n > 0) "$n 个网盘分享" else null },
+                        shares.count { it.provider == "torrent" }.let { n -> if (n > 0) "$n 个种子" else null },
                         if (channels.isNotEmpty()) "${channels.size} 个 Telegram 频道" else null).joinToString(" · ") +
                         if (busy > 0) " · 正在解析 $busy 个" else "", fontSize = 12.sp, color = P.text3)
                 }
@@ -444,6 +450,9 @@ private fun Composer(vm: MainViewModel, focus: FocusRequester) {
     var text by rememberSaveable { mutableStateOf("") }
     var plusMenu by remember { mutableStateOf(false) }
     var sheet by remember { mutableStateOf(false) }
+    val pickTorrent = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { vm.openTorrentFile(it) }
+    }
     fun pasteAndParse() {
         val clip = clipboardText(ctx)
         if (clip.isBlank()) vm.toast("剪贴板里没有文字，先去 App 里复制链接") else vm.submit(clip)
@@ -456,7 +465,7 @@ private fun Composer(vm: MainViewModel, focus: FocusRequester) {
                 modifier = Modifier.fillMaxWidth().focusRequester(focus),
                 decorationBox = { inner ->
                     Box {
-                        if (text.isEmpty()) Text("粘贴视频、网盘或 Telegram 链接…", fontSize = 16.sp, color = P.text4, maxLines = 1,
+                        if (text.isEmpty()) Text("粘贴视频、网盘、磁力或 Telegram 链接…", fontSize = 16.sp, color = P.text4, maxLines = 1,
                             overflow = TextOverflow.Ellipsis)
                         inner()
                     }
@@ -470,6 +479,12 @@ private fun Composer(vm: MainViewModel, focus: FocusRequester) {
                         MenuItem(LineIcons.Settings, "下载选项") { plusMenu = false; sheet = true }
                         MenuItem(LineIcons.Globe, "网站登录信息") { plusMenu = false; vm.showCookieManager = true }
                         MenuItem(LineIcons.BrandTelegram, "我加入的 Telegram 频道") { plusMenu = false; vm.tg.openPicker() }
+                        if (vm.bili?.loggedIn == true)
+                            MenuItem(LineIcons.BrandBilibili, "我的 B站 收藏夹") { plusMenu = false; vm.openBiliFavorites() }
+                        MenuItem(LineIcons.Magnet, "打开种子文件（.torrent）") {
+                            plusMenu = false
+                            pickTorrent.launch(arrayOf("application/x-bittorrent", "application/octet-stream", "*/*"))
+                        }
                     }
                 }
                 Spacer(Modifier.width(8.dp))
@@ -519,6 +534,10 @@ private fun DownloadOptionRows(vm: MainViewModel) {
                 "开：清晰度列表里会多出 HDR、杜比视界版本。任何手机都能下载；要在支持 HDR 的屏幕上看，颜色才会更鲜艳"
                 else "关：只列出普通版本。如果视频只有 HDR 版本，会提示到这里打开", subtitleIsTip = true) {
         Switch(vm.showHdr, { vm.toggleShowHdr(it) })
+    }
+    SettingsRow(LineIcons.Link, "每个文件的连接数", "下载视频时同时用几条连接分段下载：越多一般越快；网络差或经常失败时调小",
+        subtitleIsTip = true) {
+        Choice(listOf(1 to "1", 4 to "4", 8 to "8", 16 to "16"), vm.connections) { vm.chooseConnections(it) }
     }
     SettingsRow(LineIcons.Subtitles, "同时下载字幕", "视频有中文或原语言字幕时一起下载，存在「字幕」文件夹里", subtitleIsTip = true) {
         Switch(vm.wantSubs, { vm.toggleSubs(it) })
@@ -679,7 +698,9 @@ private fun VideoCard(item: VideoItem, vm: MainViewModel) {
                     }
                     else -> Row(verticalAlignment = Alignment.CenterVertically) {
                         PlatformTag(item.platform)
-                        Text("  " + listOf(item.uploader, fmtDuration(item.duration)).filter { it.isNotEmpty() }.joinToString(" · "),
+                        if (item.gallery.isNotEmpty()) { Spacer(Modifier.width(6.dp)); Tag("图文", P.tintInfo, P.info) }
+                        Text("  " + listOf(item.uploader, item.gallery.ifEmpty { fmtDuration(item.duration) })
+                                .filter { it.isNotEmpty() }.joinToString(" · "),
                             color = P.text3, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
@@ -732,7 +753,8 @@ private fun VideoCard(item: VideoItem, vm: MainViewModel) {
                     }))
             Spacer(Modifier.height(10.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (item.thumbnail.isNotEmpty()) RoundIcon(LineIcons.Image, { vm.coverItem = item }, size = 38.dp, iconSize = 19.dp)
+                if (item.thumbnail.isNotEmpty() && item.gallery.isEmpty())
+                    RoundIcon(LineIcons.Image, { vm.coverItem = item }, size = 38.dp, iconSize = 19.dp)
                 RoundIcon(LineIcons.X, { vm.remove(item) }, size = 38.dp, iconSize = 19.dp)
                 Spacer(Modifier.weight(1f))
                 PrimaryButton("下载", icon = LineIcons.Download) { vm.download(item) }
@@ -854,7 +876,7 @@ private fun TasksScreen(vm: MainViewModel, back: () -> Unit) {
         }
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (vm.tasks.isEmpty() && vm.pan.batches.isEmpty()) item {
-                EmptyState("还没有下载任务", "在首页粘贴视频、网盘或 Telegram 链接，点「下载」；下载在后台进行，通知栏显示进度")
+                EmptyState("还没有下载任务", "在首页粘贴视频、网盘、磁力或 Telegram 链接，点「下载」；下载在后台进行，通知栏显示进度")
             }
             items(vm.pan.batches.reversed(), key = { "b${it.id}" }) { PanBatchCard(it, vm) }
             items(vm.tasks.reversed(), key = { "t${it.id}" }) { TaskCard(it, vm) }
@@ -905,7 +927,10 @@ private fun TaskCard(task: DownloadTask, vm: MainViewModel) {
         val (status, color) = taskStatus(task)
         Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(status + if (task.status == "done" && task.note.isEmpty()) " · 已保存到「下载/${Storage.FOLDER}」" else "",
+                // 图文存在相册（「图片/链接解析下载器」），视频在「下载/链接解析下载器」
+                val where = if (task.item.options.getOrNull(task.optIndex)?.kind == "gallery") "相册「${Storage.FOLDER}」"
+                            else "「下载/${Storage.FOLDER}」"
+                Text(status + if (task.status == "done" && task.note.isEmpty()) " · 已保存到$where" else "",
                     color = color, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 val detail = taskDetail(task)
                 if (detail.isNotEmpty() && task.status != "done") Text(detail, color = P.text3, fontSize = 12.sp)
@@ -1832,20 +1857,45 @@ private fun DuplicateDialog(item: VideoItem, hit: HistoryHit, vm: MainViewModel)
 
 @Composable
 private fun EpisodeDialog(sheet: EpisodeSheet, vm: MainViewModel) {
-    val checked: SnapshotStateList<Boolean> = remember(sheet) { mutableStateListOf(*Array(sheet.episodes.size) { false }) }
+    // 勾选按链接记：B站 主页 / 收藏夹换来源后，之前勾的还在（一起加入解析）
+    val picked = remember(sheet) { mutableStateMapOf<String, Episode>() }
     var search by remember { mutableStateOf("") }
     var autoDl by remember { mutableStateOf(true) }
     var res by remember { mutableIntStateOf(0) }
+    var sourceMenu by remember { mutableStateOf(false) }
     val known = remember(sheet) { vm.items.map { it.url }.toSet() }
-    val visible = sheet.episodes.filter { search.isBlank() || search.trim() in it.title }
-    val count = checked.count { it }
-    val listState = rememberLazyListState(initialFirstVisibleItemIndex = maxOf(0, sheet.current - 2))
+    val episodes = sheet.episodes
+    val visible = episodes.filter { search.isBlank() || search.trim() in it.title }
+    val count = picked.size
+    val listState = remember(sheet, sheet.source) { LazyListState(maxOf(0, sheet.current - 2)) }
+    fun ok(e: Episode) = e.url !in known && e.index != sheet.current && !e.invalid
+    fun set(e: Episode, on: Boolean) { if (on) picked[e.url] = e else picked.remove(e.url) }
 
     Dialog(onDismissRequest = { vm.episodeSheet = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(Modifier.fillMaxSize().background(P.bg).systemBarsPadding().padding(horizontal = 14.dp)) {
             TopBar("选集", { vm.episodeSheet = null })
-            Text("${sheet.kind}：${sheet.title.ifEmpty { "未命名" }}（共 ${sheet.episodes.size} 个）", fontSize = 13.sp, color = P.text3,
-                maxLines = 2, modifier = Modifier.padding(horizontal = 6.dp))
+            Text("${sheet.kind}：${sheet.title.ifEmpty { "未命名" }}" + if (sheet.sources.size <= 1) "（共 ${episodes.size} 个）" else "",
+                fontSize = 13.sp, color = P.text3, maxLines = 2, modifier = Modifier.padding(horizontal = 6.dp))
+            if (sheet.sources.size > 1) Box(Modifier.padding(top = 10.dp)) {
+                val cur = sheet.sources.firstOrNull { it.key == sheet.source }
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(P.surface)
+                    .border(1.dp, P.border, RoundedCornerShape(14.dp)).clickable(enabled = !sheet.switching) { sourceMenu = true }
+                    .padding(horizontal = 12.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {
+                    LIcon(LineIcons.List, P.text3, 18.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Text(if (sheet.switching) "正在读取…" else (cur?.label ?: "选择列表") + "（${episodes.size} 个）",
+                        fontSize = 15.sp, color = P.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    LIcon(LineIcons.ChevronDown, P.text3, 18.dp)
+                }
+                DropdownMenu(sourceMenu, { sourceMenu = false }, containerColor = P.surface, shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.heightIn(max = 520.dp)) {
+                    sheet.sources.forEach { s ->
+                        DropdownMenuItem(text = { Text(s.label + if (s.count > 0) "（${s.count}）" else "", fontSize = 14.sp, color = P.text) },
+                            trailingIcon = { if (s.key == sheet.source) LIcon(LineIcons.Check, P.accent, 18.dp) },
+                            onClick = { sourceMenu = false; vm.switchSource(sheet, s.key) })
+                    }
+                }
+            }
             Row(Modifier.padding(vertical = 10.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(P.surface)
                 .border(1.dp, P.border, RoundedCornerShape(14.dp)).padding(horizontal = 12.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -1856,28 +1906,28 @@ private fun EpisodeDialog(sheet: EpisodeSheet, vm: MainViewModel) {
                     decorationBox = { inner -> Box { if (search.isEmpty()) Text("搜索标题…", color = P.text4, fontSize = 15.sp); inner() } })
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                fun ok(e: Episode) = e.url !in known && e.index != sheet.current
-                fun setAll(f: (Episode) -> Boolean) = sheet.episodes.forEach { e -> if (ok(e)) checked[e.index] = f(e) }
-                SmallChip("全选") { visible.forEach { if (ok(it)) checked[it.index] = true } }
-                SmallChip("全不选") { setAll { false } }
-                SmallChip("反选") { visible.forEach { if (ok(it)) checked[it.index] = !checked[it.index] } }
-                if (sheet.current >= 0) SmallChip("当前之后") { setAll { it.index > sheet.current } }
+                SmallChip("全选") { visible.forEach { if (ok(it)) set(it, true) } }
+                SmallChip("全不选") { picked.clear() }
+                SmallChip("反选") { visible.forEach { if (ok(it)) set(it, it.url !in picked) } }
+                if (sheet.current >= 0) SmallChip("当前之后") { episodes.forEach { if (ok(it)) set(it, it.index > sheet.current) } }
                 Spacer(Modifier.weight(1f))
                 Text("已选 $count", fontSize = 12.sp, color = P.text3)
             }
             LazyColumn(Modifier.weight(1f).padding(vertical = 6.dp), state = listState) {
-                items(visible, key = { it.index }) { e ->
+                items(visible, key = { "${sheet.source}:${it.index}" }) { e ->
                     val have = e.url in known || e.index == sheet.current
+                    val on = e.url in picked
                     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                        .background(if (checked[e.index]) P.tintAccent else Color.Transparent)
-                        .clickable(enabled = !have) { checked[e.index] = !checked[e.index] }
+                        .background(if (on) P.tintAccent else Color.Transparent)
+                        .clickable(enabled = ok(e)) { set(e, !on) }
                         .padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = checked[e.index], onCheckedChange = { checked[e.index] = it }, enabled = !have)
+                        Checkbox(checked = on, onCheckedChange = { set(e, it) }, enabled = ok(e))
                         Column(Modifier.weight(1f)) {
                             Text("${e.index + 1}. ${e.title}", fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                                color = if (have) P.text3 else P.text)
+                                color = if (have || e.invalid) P.text3 else P.text)
                             val meta = listOfNotNull(fmtDuration(e.duration).ifEmpty { null },
-                                if (e.index == sheet.current) "▶ 当前" else null, if (e.url in known) "已在列表里" else null)
+                                if (e.index == sheet.current) "▶ 当前" else null, if (e.url in known) "已在列表里" else null,
+                                if (e.invalid) "已失效" else null)
                             if (meta.isNotEmpty()) Text(meta.joinToString(" · "), fontSize = 12.sp, color = P.text3)
                         }
                     }
@@ -1899,7 +1949,7 @@ private fun EpisodeDialog(sheet: EpisodeSheet, vm: MainViewModel) {
                 }
                 Spacer(Modifier.height(10.dp))
                 PrimaryButton(if (count > 0) "加入解析（$count）" else "请勾选要下载的视频", Modifier.fillMaxWidth(), enabled = count > 0) {
-                    vm.addEpisodes(sheet.episodes.filter { checked[it.index] }, autoDl, res)
+                    vm.addEpisodes(picked.values.toList(), autoDl, res)
                 }
             }
         }

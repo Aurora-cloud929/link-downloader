@@ -10,19 +10,21 @@ import (
 
 // 平台 ID。
 const (
-	Baidu  = "baidu"
-	Quark  = "quark"
-	Pan123 = "pan123"
-	Mega   = "mega"
-	Direct = "direct"
+	Baidu   = "baidu"
+	Quark   = "quark"
+	Pan123  = "pan123"
+	Mega    = "mega"
+	Direct  = "direct"
+	Torrent = "torrent" // 磁力链接 / BT 种子
 )
 
 var providerNames = map[string]string{
-	Baidu:  "百度网盘",
-	Quark:  "夸克网盘",
-	Pan123: "123云盘",
-	Mega:   "Mega",
-	Direct: "直链",
+	Baidu:   "百度网盘",
+	Quark:   "夸克网盘",
+	Pan123:  "123云盘",
+	Mega:    "Mega",
+	Direct:  "直链",
+	Torrent: "BT 种子",
 }
 
 // ProviderName 返回平台的中文名。
@@ -85,4 +87,10 @@ type Session interface {
 	DownloadNote() string
 	// TaskSource 返回下载这个文件所需的信息。它会保存在下载任务里，下载时交给该平台的 Resolver。
 	TaskSource(e Entry) (json.RawMessage, error)
+}
+
+// Bundler 由「勾选的文件合成一个下载任务」的平台实现（BT 种子：一个种子一个任务，只下勾选的文件）。
+// 没实现它的平台一个文件一个任务。返回任务名（也是保存的文件 / 文件夹名）、总大小和任务里保存的平台信息。
+type Bundler interface {
+	Bundle(files []Entry) (name string, size int64, source json.RawMessage, err error)
 }

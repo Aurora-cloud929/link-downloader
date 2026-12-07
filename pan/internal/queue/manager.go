@@ -82,6 +82,7 @@ type job struct {
 	meter    speedMeter
 	speed    int64
 	phase    string
+	peers    int // 平台自己下载（BT）时连着的节点数，由 m.mu 保护
 }
 
 // New 创建队列，并从 DataDir 读取上次保存的任务和设置。调用 Start 后才会开始下载。
@@ -273,6 +274,7 @@ func (m *Manager) addLocked(req AddRequest) (TaskView, error) {
 		Size:      req.Size,
 		Status:    StatusQueued,
 		Conns:     req.Conns,
+		Files:     req.Files,
 		CreatedAt: time.Now().UnixMilli(),
 		State:     engine.State{Size: -1},
 	}
@@ -610,36 +612,41 @@ func (m *Manager) download(ctx context.Context, t *Task, j *job) error {
 	m.events.TaskUpdated(m.viewLocked(t))
 	m.mu.Unlock()
 
-	var first atomic.Pointer[engine.Source]
-	first.Store(src)
-	getSource := func(ctx context.Context, refresh bool) (*engine.Source, error) {
-		if !refresh {
-			if s := first.Swap(nil); s != nil {
-				return s, nil
+	var runErr error
+	if src.Fetch != nil {
+		runErr = m.fetch(ctx, t, j, src, partial)
+	} else {
+		var first atomic.Pointer[engine.Source]
+		first.Store(src)
+		getSource := func(ctx context.Context, refresh bool) (*engine.Source, error) {
+			if !refresh {
+				if s := first.Swap(nil); s != nil {
+					return s, nil
+				}
 			}
+			return resolve(ctx, refresh)
 		}
-		return resolve(ctx, refresh)
-	}
-	dl := engine.New(engine.Options{
-		Path:    partial,
-		Conns:   conns,
-		Client:  m.client,
-		Limiter: m.limiter,
-		Counter: &j.received,
-	}, getSource, state)
-	m.mu.Lock()
-	j.dl = dl
-	m.mu.Unlock()
+		dl := engine.New(engine.Options{
+			Path:    partial,
+			Conns:   conns,
+			Client:  m.client,
+			Limiter: m.limiter,
+			Counter: &j.received,
+		}, getSource, state)
+		m.mu.Lock()
+		j.dl = dl
+		m.mu.Unlock()
 
-	runErr := dl.Run(ctx)
+		runErr = dl.Run(ctx)
 
-	m.mu.Lock()
-	t.State = dl.State()
-	if s := dl.Size(); s >= 0 {
-		t.Size = s
+		m.mu.Lock()
+		t.State = dl.State()
+		if s := dl.Size(); s >= 0 {
+			t.Size = s
+		}
+		t.Downloaded = dl.Downloaded()
+		m.mu.Unlock()
 	}
-	t.Downloaded = dl.Downloaded()
-	m.mu.Unlock()
 	if runErr != nil {
 		return runErr
 	}
@@ -687,6 +694,25 @@ func (m *Manager) download(ctx context.Context, t *Task, j *job) error {
 		m.mu.Unlock()
 	}
 	return nil
+}
+
+// fetch 让平台自己下载（engine.Source.Fetch，BT 种子用）：进度由平台汇报，速度按已下好的字节数的增长算。
+func (m *Manager) fetch(ctx context.Context, t *Task, j *job, src *engine.Source, partial string) error {
+	var last int64
+	report := func(p engine.FetchProgress) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if p.Received > last {
+			j.received.Add(p.Received - last)
+			last = p.Received
+		}
+		t.Downloaded = p.Done
+		if p.Size >= 0 {
+			t.Size = p.Size
+		}
+		j.peers = p.Peers
+	}
+	return src.Fetch(ctx, partial, report)
 }
 
 // addCleanupLocked 记下一条失败的善后工作，稍后重试。
@@ -882,9 +908,9 @@ func (m *Manager) stopTimerLocked(id string) {
 func (m *Manager) removeLocked(t *Task, completed, deleteFile bool) {
 	m.finishInBackgroundLocked(t) // 例如删除临时转存到网盘里的文件
 	if t.FilePath != "" {
-		_ = os.Remove(t.FilePath + partialExt)
+		removePath(t.FilePath + partialExt)
 		if completed && deleteFile {
-			_ = os.Remove(t.FilePath)
+			removePath(t.FilePath)
 		}
 	}
 	delete(m.tasks, t.ID)
@@ -896,6 +922,15 @@ func (m *Manager) removeLocked(t *Task, completed, deleteFile bool) {
 	}
 	m.saveLocked()
 	m.events.TaskRemoved(t.ID)
+}
+
+// removePath 删除下载的文件；BT 种子的任务是一个文件夹，连里面的东西一起删。
+func removePath(p string) {
+	if fi, err := os.Lstat(p); err == nil && fi.IsDir() {
+		_ = os.RemoveAll(p)
+		return
+	}
+	_ = os.Remove(p)
 }
 
 // pathTakenLocked 判断某个路径是否已被其他任务占用。
@@ -926,6 +961,7 @@ func (m *Manager) viewLocked(t *Task) TaskView {
 		FinishedAt: t.FinishedAt,
 		RetryAt:    t.RetryAt,
 		Verified:   t.Verified,
+		Files:      t.Files,
 	}
 	if j := m.jobs[t.ID]; j != nil {
 		v.Phase = j.phase
@@ -933,6 +969,8 @@ func (m *Manager) viewLocked(t *Task) TaskView {
 		if j.dl != nil {
 			v.Downloaded = j.dl.Downloaded()
 			v.Conns = j.dl.ActiveConns()
+		} else if j.peers > 0 {
+			v.Conns = j.peers
 		}
 		if v.Speed > 0 && v.Size > 0 {
 			v.ETA = (v.Size - v.Downloaded) / v.Speed
@@ -990,6 +1028,8 @@ func (m *Manager) tick(checkpoint bool) {
 			if checkpoint {
 				cps = append(cps, cp{t, j, j.dl})
 			}
+		} else if j.peers > 0 {
+			item.Conns = j.peers
 		}
 		item.Downloaded, item.Size = t.Downloaded, t.Size
 		if j.speed > 0 && t.Size > 0 {
