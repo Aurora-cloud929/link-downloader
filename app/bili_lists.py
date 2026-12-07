@@ -377,7 +377,12 @@ def collection(m, proxy=None, should_stop=None):
         kind, title = '稍后再看', '我的稍后再看'
     else:
         raise ListError('不认识的 B站 链接')
-    return _with_entries({'kind': kind, 'title': title, 'current': -1, 'sources': sources}, sources[0], s, should_stop)
+    # pkey：解析记录用的唯一键（同一个主页 / 收藏夹只留一条记录，链接后面的 spm 等参数不同也算同一个）
+    pkey = {'space': f'bililist:space:{m.get("mid")}', 'fav': f'bililist:fav:{m.get("fid")}',
+            'watchlater': 'bililist:watchlater'}.get(t) or f'bililist:{t}:{m.get("sid")}'
+    uploader = title if t == 'space' else sources[0].get('owner') or ''
+    return _with_entries({'kind': kind, 'title': title, 'current': -1, 'sources': sources, 'platform': 'B站',
+                          'pkey': pkey, 'uploader': uploader}, sources[0], s, should_stop)
 
 
 def my_collection(proxy=None, should_stop=None):

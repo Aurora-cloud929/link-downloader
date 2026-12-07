@@ -846,6 +846,10 @@ class AndroidMultiVideoTest(unittest.TestCase):
             def yt():
                 return type('yt', (), {'YoutubeDL': _Ydl})
 
+            @staticmethod
+            def platform_name(info):
+                return 'YouTube'
+
         saved = (b._core, b._video_result)
         b._core = _Core
         b._video_result = lambda info, url, s, logger, probe=True: {'key': info['id'], 'probe': probe}

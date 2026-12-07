@@ -77,6 +77,28 @@ def load_lazy(col, flat_extract):
     return col
 
 
+KIND_LABELS = {'UP 主': 'UP 主主页', '频道视频': '频道'}
+
+
+def kind_label(col):
+    """列表卡片上的类型：UP 主主页 / 收藏夹 / 合集 / 系列 / 稍后再看 / 播放列表…"""
+    k = col.get('kind') or '播放列表'
+    return KIND_LABELS.get(k, k)
+
+
+def summary(col):
+    """列表卡片 / 解析记录里的一行说明：「投稿视频 305 个 · 共 19 个列表」「51 个视频」"""
+    entries = col.get('entries') or []
+    srcs = col.get('sources') or []
+    if len(srcs) > 1:
+        cur = next((x for x in srcs if x.get('key') == col.get('source')), srcs[0])
+        n = cur.get('count') or len(entries)
+        name = cur.get('label') or cur.get('title') or '当前列表'
+        return f'{name} {n} 个 · 共 {len(srcs)} 个列表'
+    n = (srcs[0].get('count') if srcs else 0) or len(entries)
+    return f'{n} 个视频' if n else ''
+
+
 def from_playlist(pl, kind='播放列表'):
     """把 yt-dlp 平铺的播放列表 info 转成选集格式。"""
     entries = []

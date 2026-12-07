@@ -314,7 +314,19 @@ def _bili_list_result(url):
         return {'error': f'读取 B站 列表失败：{_bili_error(e)}'}
     if not col.get('entries') and len(col.get('sources') or []) <= 1:
         return {'error': '这个列表是空的（或者全是音频 / 课程，不是视频）'}
+    _list_record(col, url)
     return {'playlist': _list_sheet(col)}
+
+
+def _list_record(col, url):
+    """列表（B站 主页 / 收藏夹 / 播放列表）也记一条解析记录（同电脑版）：历史记录里点一下就能重新打开"""
+    from app import collection
+    info = ' · '.join(x for x in (collection.kind_label(col), collection.summary(col)) if x)
+    try:
+        _history.add_parse('video', col.get('pkey') or f'list:{url}', col.get('title') or url, col.get('platform') or '',
+                           col.get('uploader') or '', url, info, len(col.get('entries') or []))
+    except Exception:  # noqa: BLE001 - 记不上历史不影响解析
+        pass
 
 
 def _list_sheet(col):
@@ -322,7 +334,10 @@ def _list_sheet(col):
     key = f'bililist:{id(col)}'
     with _lock:
         _cols[key] = col
+    from app import collection
     return {'key': key, 'kind': col['kind'], 'title': col.get('title') or '', 'current': -1,
+            'platform': col.get('platform') or '', 'uploader': col.get('uploader') or '',
+            'label': collection.kind_label(col), 'summary': collection.summary(col),
             'entries': col.get('entries') or [], 'source': col.get('source') or '',
             'sources': [{'key': x['key'], 'label': x.get('label') or x.get('title') or '', 'count': x.get('count') or 0}
                         for x in col.get('sources') or []]}
@@ -373,6 +388,10 @@ def _playlist_result(raw_info, url, s, logger):
         else:
             videos.append(r)
     col = collection.from_playlist({'title': raw_info.get('title'), 'entries': refs}) if refs else None
+    if col:
+        col['platform'] = _core.platform_name(raw_info)
+        _list_record(col, url)
+        col['label'], col['summary'] = collection.kind_label(col), collection.summary(col)
     out = {}
     if videos:
         out['videos'] = videos

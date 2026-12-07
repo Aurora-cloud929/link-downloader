@@ -929,6 +929,8 @@ class Parser:
                 elif e.get('url'):
                     refs.append(e)
             col = collection.from_playlist({'title': info.get('title'), 'entries': refs}) if refs else None
+            if col:
+                col['platform'] = platform_name(info)
             if col and on_expand:
                 on_expand(url, col)         # 交给界面弹出选集窗口，用户勾选后再逐个解析
             elif not refs and not any(e.get('formats') for e in entries):

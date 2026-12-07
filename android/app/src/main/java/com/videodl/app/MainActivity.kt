@@ -423,7 +423,10 @@ private fun ResultList(vm: MainViewModel) {
                     channels.count { it.state == "opening" }
                 Column(Modifier.weight(1f)) {
                     Text("解析结果", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = P.text)
-                    Text(listOfNotNull(if (vm.items.isNotEmpty()) "$ok / ${vm.items.size} 个视频" else null,
+                    val lists = vm.items.count { it.state == "list" }
+                    val videos = vm.items.size - lists
+                    Text(listOfNotNull(if (videos > 0) "$ok / $videos 个视频" else null,
+                        if (lists > 0) "$lists 个列表" else null,
                         shares.count { it.provider != "torrent" }.let { n -> if (n > 0) "$n 个网盘分享" else null },
                         shares.count { it.provider == "torrent" }.let { n -> if (n > 0) "$n 个种子" else null },
                         if (channels.isNotEmpty()) "${channels.size} 个 Telegram 频道" else null).joinToString(" · ") +
@@ -680,14 +683,15 @@ private fun VideoCard(item: VideoItem, vm: MainViewModel) {
                         modifier = Modifier.fillMaxSize())
                     item.state == "parsing" -> Spark(30.dp, busy = true)
                     item.state == "error" -> Text("解析失败", color = P.text3, fontSize = 12.sp)
+                    item.state == "list" -> LIcon(LineIcons.List, P.text3, 28.dp)
                     else -> Text(item.platform, color = P.text3, fontSize = 12.sp)
                 }
             }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(item.title, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, lineHeight = 20.sp,
-                    fontWeight = if (item.state == "ok") FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (item.state == "ok") P.text else P.text3)
+                    fontWeight = if (item.state == "ok" || item.state == "list") FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (item.state == "ok" || item.state == "list") P.text else P.text3)
                 Spacer(Modifier.height(5.dp))
                 when (item.state) {
                     "parsing" -> Text("正在解析…", color = P.text3, fontSize = 13.sp)
@@ -695,6 +699,15 @@ private fun VideoCard(item: VideoItem, vm: MainViewModel) {
                         LIcon(LineIcons.Alert, P.err, 15.dp, Modifier.padding(top = 2.dp))
                         Spacer(Modifier.width(5.dp))
                         Text(item.error, color = P.err, fontSize = 13.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    }
+                    "list" -> Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (item.platform.isNotEmpty()) { PlatformTag(item.platform); Spacer(Modifier.width(6.dp)) }
+                            Tag(item.listLabel, P.tintInfo, P.info)
+                        }
+                        val info = listOf(item.uploader, item.listInfo).filter { it.isNotEmpty() }.joinToString(" · ")
+                        if (info.isNotEmpty()) Text(info, color = P.text3, fontSize = 12.sp, maxLines = 2,
+                            overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
                     }
                     else -> Row(verticalAlignment = Alignment.CenterVertically) {
                         PlatformTag(item.platform)
@@ -758,6 +771,12 @@ private fun VideoCard(item: VideoItem, vm: MainViewModel) {
                 RoundIcon(LineIcons.X, { vm.remove(item) }, size = 38.dp, iconSize = 19.dp)
                 Spacer(Modifier.weight(1f))
                 PrimaryButton("下载", icon = LineIcons.Download) { vm.download(item) }
+            }
+        } else if (item.state == "list") {
+            Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                RoundIcon(LineIcons.X, { vm.remove(item) }, size = 38.dp, iconSize = 19.dp)
+                Spacer(Modifier.weight(1f))
+                PrimaryButton("选择视频", icon = LineIcons.List) { vm.openList(item) }
             }
         } else {
             Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.End,

@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import (
-    comments,
+    collection, comments,
     APP_NAME, APP_VERSION, avatar, bilibili, core, core_update, greetings, icons, pan, proc_job, runtime_update,
     logsafe, task_store, theme, ui,
 )
@@ -234,6 +234,7 @@ class ResultRow:
         self.picked = None           # 用户在下拉框里手动选的清晰度（格式）：卡片重画后选回去
         self.auto_download = False   # 从选集加入：解析完自动下载
         self.from_collection = False
+        self.collection = None       # 列表卡片（state='list'：B站 主页 / 收藏夹 / 播放列表）：选集窗口的内容
 
     @property
     def cover_url(self):
@@ -2244,13 +2245,32 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             self._check_core_update()
 
     def _on_expanded(self, token, col):
-        """粘贴的是播放列表 / 收藏夹等：先让用户勾选要哪些视频。"""
+        """粘贴的是 B站 主页 / 收藏夹 / 播放列表等：卡片留着当「列表卡片」（点「选择视频」随时再打开选集），
+        记一条解析记录（历史记录里点一下就能重新打开），然后先弹出选集让用户勾选要哪些视频。"""
         row = self.rows.get(token)
         if row is None:
             return
-        if row.state == 'parsing':
-            self._remove_result(token)
-        self._choose_episodes(col)
+        if row.state != 'parsing':          # 同一个链接已经解析出了视频（少见）：只弹选集
+            self._choose_episodes(col)
+            return
+        row.state, row.collection = 'list', col
+        self._render_result(row)
+        self._update_res_label()
+        info = ' · '.join(x for x in (collection.kind_label(col), collection.summary(col)) if x)
+        self._record_parse(VIDEO, col.get('pkey') or f'list:{row.url}', col.get('title') or row.url,
+                           col.get('platform') or '', col.get('uploader') or '', row.url, info,
+                           len(col.get('entries') or []))
+        self._open_list(token)
+
+    def _open_list(self, token):
+        """列表卡片的「选择视频」：打开选集窗口；关掉后卡片上的说明跟着更新（选集里可能换了来源）"""
+        row = self.rows.get(token)
+        if row is None or row.collection is None:
+            return
+        self._choose_episodes(row.collection)
+        row = self.rows.get(token)
+        if row is not None and row.state == 'list' and row.card is not None and shiboken6.isValid(row.card):
+            self._render_result(row)
 
     def _choose_episodes(self, col):
         loader = None
@@ -2432,6 +2452,30 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             row.dl_btn = dl
             act.addWidget(dl)
             col.addLayout(act)
+        elif row.state == 'list':
+            lst = row.collection or {}
+            platform = lst.get('platform') or ''
+            cover.set_placeholder(platform)
+            name = lst.get('title') or row.url
+            title = ElidedLabel(name, 'cardTitle')
+            title.set_full_text(name, f'{name}\n{row.url}')
+            col.addWidget(title)
+            line = QHBoxLayout()
+            line.setSpacing(6)
+            if platform:
+                line.addWidget(PlatformTag(platform))
+            line.addWidget(label(collection.kind_label(lst), 'tagInfo'))
+            line.addWidget(ElidedLabel(' · '.join(x for x in (lst.get('uploader') if lst.get('uploader') != name else '',
+                                                              collection.summary(lst)) if x), 'meta'), 1)
+            col.addLayout(line)
+            col.addStretch(1)
+            act = QHBoxLayout()
+            act.setSpacing(6)
+            act.addStretch(1)
+            act.addWidget(button('移除', lambda: self._remove_result(token), 'ghost'))
+            act.addWidget(button('选择视频…', lambda: self._open_list(token), 'primary',
+                                 '打开列表，勾选要下载的视频（可以换列表、全选）', 'list'))
+            col.addLayout(act)
         else:
             title = ElidedLabel(row.url, 'cardTitleDim')
             title.set_full_text(row.url)
@@ -2554,12 +2598,14 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             self._res_label_timer.start(0)
 
     def _do_update_res_label(self):
-        total = len(self.rows)
+        lists = sum(1 for r in self.rows.values() if r.state == 'list')     # 列表卡片（B站 主页 / 收藏夹…）不算视频
+        total = len(self.rows) - lists
         ok = sum(1 for r in self.rows.values() if r.state == 'ok')
         busy = sum(1 for r in self.rows.values() if r.state == 'parsing')
         busy += sum(1 for card in self.pan_cards.values() if shiboken6.isValid(card) and card.state == 'opening')
         busy += sum(1 for card in self.tg_cards.values() if shiboken6.isValid(card) and card.state == 'opening')
-        bits = [f'{ok} / {total} 个视频' if total else '', f'{len(self.pan_cards)} 个网盘分享' if self.pan_cards else '',
+        bits = [f'{ok} / {total} 个视频' if total else '', f'{lists} 个列表' if lists else '',
+                f'{len(self.pan_cards)} 个网盘分享' if self.pan_cards else '',
                 f'{len(self.tg_cards)} 个 Telegram 频道' if self.tg_cards else '']
         if self.sniff_card is not None:
             bits.append('网页嗅探')
@@ -3482,10 +3528,13 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                 v = row.video
                 m.addAction(ic('chat'), '抓取评论…', lambda: self.open_comments(cm_url, v.title, v.info.get('comment_count') or 0))
             m.addSeparator()
+        if row.state == 'list':
+            m.addAction(ic('list'), '选择视频…', lambda: self._open_list(token))
+            m.addSeparator()
         m.addAction(ic('refresh'), '重新解析', lambda: self._start_parse(token))
         m.addAction(ic('copy'), '复制链接', lambda: QGuiApplication.clipboard().setText(row.url))
         m.addAction(ic('external'), '在浏览器中打开', lambda: QDesktopServices.openUrl(QUrl(row.url)))
-        if row.extra is None:
+        if row.extra is None and row.state != 'list':
             m.addAction(ic('globe'), '从网页里找视频', lambda: self.sniff_start(row.url))
         if row.state == 'error':
             m.addAction(ic('copy'), '复制错误信息', lambda: QGuiApplication.clipboard().setText(row.error_raw or row.error))

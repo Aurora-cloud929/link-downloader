@@ -73,6 +73,10 @@ class VideoItem(val id: Long, val url: String) {
     var latestError = ""                           // 查到已经是最新内核时换上的报错（不再叫人去更新内核）
     var key = ""
     var fromCollection = false
+    /** 列表卡片（state = "list"：B站 主页 / 收藏夹 / 播放列表）：选集面板的内容，点「选择视频」再打开 */
+    var sheet: JSONObject? = null
+    var listLabel by mutableStateOf("")     // 列表的类型：UP 主主页 / 收藏夹 / 合集…
+    var listInfo by mutableStateOf("")      // 投稿视频 305 个 · 共 19 个列表
     var autoRes: Int? = null          // 从选集加入且勾了「自动下载」：解析完按这个清晰度下载（0 = 最高）
 }
 
@@ -967,10 +971,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         if (r.has("playlist")) {
-            // 粘贴的是播放列表 / 收藏夹：直接弹出选集
-            items.remove(item)
+            // 粘贴的是 B站 主页 / 收藏夹 / 播放列表：卡片留着当「列表卡片」（点「选择视频」随时再打开选集），
+            // 先弹出选集。Python 那边记了一条解析记录（历史记录里点一下就能重新打开）
             val p = r.getJSONObject("playlist")
+            item.sheet = p
+            item.title = p.optString("title").ifEmpty { item.url }
+            item.platform = p.optString("platform")
+            item.uploader = p.optString("uploader").takeIf { it != item.title } ?: ""
+            item.listLabel = p.optString("label").ifEmpty { p.optString("kind", "播放列表") }
+            item.listInfo = p.optString("summary")
+            item.state = "list"
             episodeSheet = sheetOf(p)
+            afterParseRecorded()
             return
         }
         if (r.has("error")) {
@@ -1047,6 +1059,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun backToResults() { fresh = false }
 
     // ------------------------------------------------------------ 合集 / 选集
+
+    /** 列表卡片的「选择视频」：再打开一次选集 */
+    fun openList(item: VideoItem) {
+        item.sheet?.let { episodeSheet = sheetOf(it) }
+    }
 
     fun openCollection(item: VideoItem) {
         if (loadingEpisodes) return
