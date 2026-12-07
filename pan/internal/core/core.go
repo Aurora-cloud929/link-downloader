@@ -297,6 +297,16 @@ func (c *Core) ListShareDir(ctx context.Context, sid, dirID string) ([]share.Ent
 	return entries, err
 }
 
+// ListShareTree 把几个文件夹连同下面每一层一次读完（网盘文件搜索：没点开过的文件夹也要能搜到）。
+func (c *Core) ListShareTree(ctx context.Context, sid string, dirIDs []string) (TreeResult, error) {
+	ctx = c.captchaContext(ctx)
+	s, err := c.session(sid)
+	if err != nil {
+		return TreeResult{}, err
+	}
+	return c.listTree(ctx, sid, s.sess, dirIDs)
+}
+
 // AddShareTasks 把选中的文件和文件夹（会展开成里面的所有文件）加入下载队列，
 // 并在 saveDir 下按分享里的目录结构保存。
 func (c *Core) AddShareTasks(ctx context.Context, sid string, entries []share.Entry, saveDir string) (AddResult, error) {

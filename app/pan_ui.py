@@ -176,6 +176,8 @@ class PanTree(QTreeWidget):
         self.itemExpanded.connect(self._expand)
         self.itemChanged.connect(self._on_changed)
         self._loading = {}          # 正在读取的文件夹 ID → 那一行
+        self.filter_text = ''       # 搜索中：只显示名字里有这几个字（小写）的
+        self._auto_open = []        # 搜索时自动展开的文件夹（清空搜索时收回去）
         card.engine.list_progress.connect(self._on_list_progress)
 
     def _on_changed(self, item, col):
@@ -187,7 +189,7 @@ class PanTree(QTreeWidget):
                 self.blockSignals(False)
         self.selection_changed.emit()
 
-    def add_entries(self, parent, entries, state=Qt.Checked):
+    def add_entries(self, parent, entries, state=Qt.Checked, quiet=False):
         self.blockSignals(True)
         for e in entries:
             it = QTreeWidgetItem([e['name'], '' if e.get('isDir') else fmt_bytes(e.get('size', -1))])
@@ -207,6 +209,10 @@ class PanTree(QTreeWidget):
             else:
                 parent.addChild(it)
         self.blockSignals(False)
+        if quiet:
+            return
+        if self.filter_text:       # 搜索中又读出来新内容：重新过滤一遍
+            self.apply_filter(self.filter_text)
         self.fit_height()          # 展开的文件夹读完后，列表跟着变高
         self.selection_changed.emit()
 
@@ -295,15 +301,160 @@ class PanTree(QTreeWidget):
         return [e for e in out if e]
 
     def set_all(self, on):
+        """全选 / 全不选；搜索时只管搜到的那些"""
+        st = Qt.Checked if on else Qt.Unchecked
         self.blockSignals(True)
-        for i in range(self.topLevelItemCount()):
-            self.topLevelItem(i).setCheckState(0, Qt.Checked if on else Qt.Unchecked)
+        if self.filter_text:
+            for it in self.matches():
+                it.setCheckState(0, st)
+        else:
+            for i in range(self.topLevelItemCount()):
+                self.topLevelItem(i).setCheckState(0, st)
+        self._sync_rest()
         self.blockSignals(False)
         self.selection_changed.emit()
 
     def all_checked(self):
+        if self.filter_text:
+            hits = self.matches()
+            return bool(hits) and all(it.checkState(0) == Qt.Checked for it in hits)
         n = self.topLevelItemCount()
         return n > 0 and all(self.topLevelItem(i).checkState(0) == Qt.Checked for i in range(n))
+
+    def _sync_rest(self, partial=None):
+        """信号关着改了勾选时，补上正在读取的文件夹「还没读出来的那些算不算勾选」（见 REST）"""
+        for it in self._loading.values():
+            if shiboken6.isValid(it):
+                st = it.checkState(0)
+                if st != Qt.PartiallyChecked:
+                    it.setData(0, self.REST, st)
+                elif partial is not None:
+                    it.setData(0, self.REST, partial)
+
+    # ---- 搜索（网盘文件太多时按文件名找）
+
+    def unloaded_dirs(self):
+        """还没读过的文件夹 ID（每一层都找；正在读的文件夹里已经显示出来的也算）"""
+        out = []
+
+        def walk(parent):
+            for i in range(parent.childCount()):
+                it = parent.child(i)
+                e = it.data(0, self.ENTRY) or {}
+                if not e.get('isDir'):
+                    continue
+                if it.data(0, self.LOADED) or it.data(0, self.LOADING):
+                    walk(it)
+                else:
+                    out.append(e['id'])
+        walk(self.invisibleRootItem())
+        return out
+
+    def fill(self, dirs):
+        """把引擎 listTree 读出来的内容（文件夹 ID → 里面的条目）填进还没读过的文件夹，一层层往下"""
+        def walk(parent):
+            for i in range(parent.childCount()):
+                it = parent.child(i)
+                e = it.data(0, self.ENTRY) or {}
+                if not e.get('isDir'):
+                    continue
+                if not it.data(0, self.LOADED) and not it.data(0, self.LOADING):
+                    kids = dirs.get(e.get('id'))
+                    if kids is None:
+                        continue
+                    st = Qt.Checked if it.checkState(0) == Qt.Checked else Qt.Unchecked
+                    self.blockSignals(True)
+                    it.setData(0, self.LOADED, True)
+                    if not kids:
+                        it.setChildIndicatorPolicy(QTreeWidgetItem.DontShowIndicator)
+                        it.setText(1, '空文件夹')
+                    self.blockSignals(False)
+                    if kids:
+                        self.add_entries(it, kids, st, quiet=True)
+                walk(it)
+        walk(self.invisibleRootItem())
+        if self.filter_text:
+            self.apply_filter(self.filter_text)
+        self.fit_height()
+        self.selection_changed.emit()
+
+    def apply_filter(self, q):
+        """只显示名字里有 q（小写）的文件 / 文件夹和它们的上级文件夹（自动展开）；文件夹名字搜到时里面的全显示。
+        返回搜到几个。"""
+        self.filter_text = q
+        found = 0
+        self.blockSignals(True)     # 展开时不触发「点开文件夹去读」：有搜到东西的文件夹都已经读过了
+
+        def walk(parent, show_all):
+            nonlocal found
+            any_shown = False
+            for i in range(parent.childCount()):
+                it = parent.child(i)
+                e = it.data(0, self.ENTRY) or {}
+                hit = q in (e.get('name') or '').lower()
+                found += hit
+                shown = show_all or hit
+                if e.get('isDir') and it.childCount():
+                    inner = walk(it, shown)
+                    if inner and not shown and not it.isExpanded():
+                        it.setExpanded(True)
+                        self._auto_open.append(it)
+                    shown = shown or inner
+                it.setHidden(not shown)
+                any_shown = any_shown or shown
+            return any_shown
+        walk(self.invisibleRootItem(), False)
+        self.blockSignals(False)
+        self.fit_height()
+        return found
+
+    def clear_filter(self):
+        if not self.filter_text:
+            return
+        self.filter_text = ''
+        self.blockSignals(True)
+
+        def walk(parent):
+            for i in range(parent.childCount()):
+                it = parent.child(i)
+                it.setHidden(False)
+                walk(it)
+        walk(self.invisibleRootItem())
+        for it in self._auto_open:
+            if shiboken6.isValid(it):
+                it.setExpanded(False)
+        self._auto_open = []
+        self.blockSignals(False)
+        self.fit_height()
+
+    def matches(self):
+        """搜到的条目：名字里有搜索词的（文件夹搜到时就是文件夹本身，不再往里找）"""
+        out, q = [], self.filter_text
+
+        def walk(parent):
+            for i in range(parent.childCount()):
+                it = parent.child(i)
+                if it.isHidden():
+                    continue
+                e = it.data(0, self.ENTRY) or {}
+                if q in (e.get('name') or '').lower():
+                    out.append(it)
+                elif e.get('isDir'):
+                    walk(it)
+        walk(self.invisibleRootItem())
+        return out
+
+    def select_only_matches(self):
+        """只勾搜到的，别的全部取消"""
+        hits = self.matches()
+        self.blockSignals(True)
+        for i in range(self.topLevelItemCount()):
+            self.topLevelItem(i).setCheckState(0, Qt.Unchecked)
+        for it in hits:
+            it.setCheckState(0, Qt.Checked)
+        self._sync_rest(partial=Qt.Unchecked)
+        self.blockSignals(False)
+        self.selection_changed.emit()
 
     def fit_height(self):
         rows = 0
@@ -311,8 +462,10 @@ class PanTree(QTreeWidget):
         def count(parent):
             nonlocal rows
             for i in range(parent.childCount()):
-                rows += 1
                 it = parent.child(i)
+                if it.isHidden():
+                    continue
+                rows += 1
                 if it.isExpanded():
                     count(it)
         count(self.invisibleRootItem())
@@ -337,6 +490,8 @@ class PanCard(Card):
         self.add_note = ''
         self.save_dir = win.pan_save_dir(self.provider)
         self.tree = None
+        self.search = self.find_label = self.only_btn = None
+        self._tree_req, self._tree_asked, self._tree_note = None, set(), ''
         self.v = QVBoxLayout(self)
         self.v.setContentsMargins(14, 14, 16, 14)
         self.v.setSpacing(12)
@@ -517,6 +672,27 @@ class PanCard(Card):
         head.setSpacing(8)
         self.all_box = QCheckBox('全选')
         head.addWidget(self.all_box)
+        # 文件多 / 有文件夹时可以按文件名搜（没点开过的文件夹第一次搜的时候一起读出来）
+        self.search = self.find_label = self.only_btn = None
+        self._tree_req, self._tree_asked, self._tree_note = None, set(), ''
+        if not single and (dirs or len(entries) > 15):
+            self.search = QLineEdit()
+            self.search.setObjectName('panSearch')
+            self.search.setPlaceholderText('搜索文件名')
+            self.search.setClearButtonEnabled(True)
+            self.search.addAction(icons.icon('search', c('text3'), 16), QLineEdit.LeadingPosition)
+            self.search.setMaximumWidth(220)
+            timer = QTimer(self.search)
+            timer.setSingleShot(True)
+            timer.setInterval(250)
+            timer.timeout.connect(self._on_search)
+            self.search.textChanged.connect(lambda _t: timer.start())
+            head.addWidget(self.search, 1)
+            self.find_label = _label('', 'meta')
+            head.addWidget(self.find_label)
+            self.only_btn = _button('只选这些', self._select_matches, tip='只勾选搜到的，其它的全部取消')
+            self.only_btn.hide()
+            head.addWidget(self.only_btn)
         head.addStretch(1)
         self.sum_label = _label('', 'meta')
         head.addWidget(self.sum_label)
@@ -556,6 +732,53 @@ class PanCard(Card):
     def _fit_tree(self):
         if self.tree is not None and shiboken6.isValid(self.tree):
             self.tree.fit_height()
+
+    def _on_search(self):
+        tree = self.tree
+        if self.search is None or tree is None or not shiboken6.isValid(tree):
+            return
+        q = self.search.text().strip().lower()
+        if not q:
+            tree.clear_filter()
+            self.find_label.setText('')
+            self.only_btn.hide()
+            self.all_box.setText('全选')
+            self._update_summary()
+            return
+        self.all_box.setText('全选搜到的')
+        # 还没读过的文件夹一次读完（每一层），读完再搜一遍
+        need = [i for i in tree.unloaded_dirs() if i not in self._tree_asked]
+        if need and self._tree_req is None:
+            self._tree_asked.update(need)
+            self._tree_note = ''
+
+            def done(res, err, t=tree):
+                if not shiboken6.isValid(self):
+                    return
+                self._tree_req = None
+                if self.tree is not t or not shiboken6.isValid(t):
+                    return
+                if err:
+                    self._tree_note = f'有的文件夹没读出来：{err}'
+                else:
+                    res = res or {}
+                    t.fill(res.get('dirs') or {})
+                    self._tree_note = ('文件太多，只搜了前 2 万个' if res.get('truncated') else
+                                       f'{res["failed"]} 个文件夹没读出来' if res.get('failed') else '')
+                self._on_search()
+            self._tree_req = self.engine.call('listTree', {'sessionId': self.session, 'ids': need}, done)
+        n = tree.apply_filter(q)
+        if self._tree_req is not None:
+            text = f'找到 {n} 个，还在读取文件夹…'
+        else:
+            text = (f'找到 {n} 个' if n else '没有找到') + (f'（{self._tree_note}）' if self._tree_note else '')
+        self.find_label.setText(text)
+        self.only_btn.setVisible(n > 0)
+        self._update_summary()
+
+    def _select_matches(self):
+        if self.tree is not None and shiboken6.isValid(self.tree):
+            self.tree.select_only_matches()
 
     def _set_body(self, w):
         if self.body is not None:
@@ -688,6 +911,9 @@ class PanCard(Card):
                                     done)
 
     def on_add_progress(self, data):
+        if self._tree_req is not None and data.get('sessionId') == self.session and self.find_label is not None \
+                and shiboken6.isValid(self.find_label):      # 搜索时读取全部文件夹
+            self.find_label.setText(f'正在读取文件夹：已读 {data.get("folders", 0)} 个…')
         if self.adding and data.get('sessionId') == self.session and shiboken6.isValid(self.add_label):
             self.add_label.setText(f'正在读取文件夹：已读 {data.get("folders", 0)} 个，找到 {data.get("files", 0)} 个文件')
 

@@ -213,12 +213,28 @@ private fun PanShareBody(s: PanShare, vm: MainViewModel) {
     val picked = pan.picked(s)
     if (!single && s.roots.isNotEmpty()) {
         Spacer(Modifier.height(10.dp))
-        val allOn = s.roots.all { it.state == androidx.compose.ui.state.ToggleableState.On }
+        // 文件多 / 有文件夹时可以按文件名搜（没点开过的文件夹第一次搜的时候一起读出来）
+        val searching = s.q.isNotEmpty()
+        if (s.roots.any { it.isDir } || s.roots.size > 15) {
+            SearchField(s.query, { pan.search(s, it) }, "搜索文件名", Modifier.fillMaxWidth())
+            if (searching) {
+                val n = pan.hitCount(s)
+                Row(Modifier.fillMaxWidth().padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (s.treeLoading) "找到 $n 个，${s.treeNote}"
+                         else (if (n > 0) "找到 $n 个" else "没有找到") + if (s.treeNote.isNotEmpty()) "（${s.treeNote}）" else "",
+                        fontSize = 12.sp, color = P.text3, lineHeight = 16.sp, modifier = Modifier.weight(1f))
+                    if (n > 0) TextButton(onClick = { pan.selectOnly(s) }) { Text("只选这些", color = P.brand, fontSize = 13.sp) }
+                }
+            } else Spacer(Modifier.height(4.dp))
+        }
+        val hits = if (searching) pan.matches(s) else emptyList()
+        val allOn = if (searching) hits.isNotEmpty() && hits.all { it.state == androidx.compose.ui.state.ToggleableState.On }
+            else s.roots.all { it.state == androidx.compose.ui.state.ToggleableState.On }
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Row(Modifier.clip(RoundedCornerShape(8.dp)).clickable { pan.setAll(s, !allOn) }.padding(end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(allOn, { pan.setAll(s, it) }, colors = checkColors())
-                Text("全选", fontSize = 14.sp, color = P.text)
+                Text(if (searching) "全选搜到的" else "全选", fontSize = 14.sp, color = P.text)
             }
             Spacer(Modifier.weight(1f))
             val files = picked.filter { !it.isDir }

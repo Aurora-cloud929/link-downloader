@@ -961,7 +961,7 @@ private fun TaskCard(task: DownloadTask, vm: MainViewModel) {
 // ================================================================ 历史页（可按分区筛选）
 
 @Composable
-private fun SearchField(value: String, onChange: (String) -> Unit, hint: String, modifier: Modifier = Modifier,
+internal fun SearchField(value: String, onChange: (String) -> Unit, hint: String, modifier: Modifier = Modifier,
                         focus: FocusRequester? = null) {
     Row(modifier.clip(RoundedCornerShape(14.dp)).background(P.surface).border(1.dp, P.border, RoundedCornerShape(14.dp))
         .padding(horizontal = 12.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {

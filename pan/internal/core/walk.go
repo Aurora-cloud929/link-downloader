@@ -147,3 +147,100 @@ func listWithRetry(ctx context.Context, sess share.Session, dirID string) ([]sha
 	}
 	return nil, err
 }
+
+// maxTreeEntries 是 listTree 最多读出的条目数（文件 + 文件夹），超过就停下，界面提示只搜了一部分。
+const maxTreeEntries = maxFilesPerAdd
+
+// TreeResult 是 listTree 的结果：文件夹 ID → 里面的条目（每一层都有）。
+type TreeResult struct {
+	Dirs      map[string][]share.Entry `json:"dirs"`
+	Failed    int                      `json:"failed,omitempty"`    // 重试后还是没读出来的文件夹数
+	Truncated bool                     `json:"truncated,omitempty"` // 条目太多，没读完
+}
+
+// listTree 把几个文件夹连同下面每一层子文件夹一次读完（网盘文件搜索用：没点开过的文件夹也要能搜到）。
+// 和 collectFiles 一样同时读几个、失败重试、定时报告进度（AddProgress）；
+// 和它不同的是某个文件夹读不出来不会中止整个读取，只记进 Failed。
+func (c *Core) listTree(ctx context.Context, sid string, sess share.Session, dirIDs []string) (TreeResult, error) {
+	var (
+		mu         sync.Mutex
+		res        = TreeResult{Dirs: map[string][]share.Entry{}}
+		wg         sync.WaitGroup
+		sem        = make(chan struct{}, walkConcurrency)
+		entries    atomic.Int64
+		lastReport atomic.Int64
+	)
+	parent := ctx
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sink, _ := c.events.(AddProgressSink)
+	report := func(force bool) {
+		if sink == nil {
+			return
+		}
+		now := time.Now().UnixMilli()
+		last := lastReport.Load()
+		if !force && now-last < 300 {
+			return
+		}
+		if lastReport.CompareAndSwap(last, now) || force {
+			mu.Lock()
+			folders := len(res.Dirs)
+			mu.Unlock()
+			sink.AddProgress(AddProgress{SessionID: sid, Folders: folders, Files: int(entries.Load())})
+		}
+	}
+
+	var visit func(id string, depth int)
+	visit = func(id string, depth int) {
+		defer wg.Done()
+		if depth > maxWalkDepth {
+			return
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		children, err := listWithRetry(ctx, sess, id)
+		<-sem
+		if ctx.Err() != nil {
+			return
+		}
+		mu.Lock()
+		if err != nil {
+			res.Failed++
+			mu.Unlock()
+			return
+		}
+		if children == nil {
+			children = []share.Entry{}
+		}
+		res.Dirs[id] = children
+		mu.Unlock()
+		if entries.Add(int64(len(children))) > maxTreeEntries {
+			mu.Lock()
+			res.Truncated = true
+			mu.Unlock()
+			cancel()
+			return
+		}
+		for _, ch := range children {
+			if ch.IsDir {
+				wg.Add(1)
+				go visit(ch.ID, depth+1)
+			}
+		}
+		report(false)
+	}
+	for _, id := range dirIDs {
+		wg.Add(1)
+		go visit(id, 0)
+	}
+	wg.Wait()
+	if parent.Err() != nil { // 界面取消了（关掉了这个分享）
+		return TreeResult{}, errors.New("已取消")
+	}
+	report(true)
+	return res, nil
+}

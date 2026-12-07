@@ -278,6 +278,8 @@ func (s *server) dispatch(ctx context.Context, method string, p params) (any, er
 		return c.OpenShare(ctx, p.Link, p.Pwd)
 	case "listDir":
 		return c.ListShareDir(ctx, p.SessionID, p.DirID)
+	case "listTree":
+		return c.ListShareTree(ctx, p.SessionID, p.IDs)
 	case "addShareTasks":
 		return c.AddShareTasks(ctx, p.SessionID, p.Entries, p.SaveDir)
 	case "closeShare":

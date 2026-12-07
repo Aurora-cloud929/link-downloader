@@ -28,6 +28,7 @@ val PAN_LOGOS = mapOf("baidu" to "brand_baidupan", "quark" to "brand_quark", "pa
 class PanNode(val entry: JSONObject, val depth: Int, val parent: PanNode?) {
     val id: String = entry.optString("id")
     val name: String = entry.optString("name")
+    val lname = name.lowercase()            // 搜索用
     val isDir = entry.optBoolean("isDir")
     val size = entry.optLong("size", -1)
     var state by mutableStateOf(ToggleableState.On)
@@ -61,6 +62,14 @@ class PanShare(val seq: Long, val link: JSONObject) {
     var addNote by mutableStateOf("")
     val batchIds = mutableStateListOf<Long>()
     var req = 0L
+    /** 搜索文件名（文件太多时）：搜索词；没点开过的文件夹第一次搜的时候一次读完（listTree） */
+    var query by mutableStateOf("")
+    var treeReq = 0L
+    var treeLoading by mutableStateOf(false)
+    var treeNote by mutableStateOf("")
+    val treeAsked = HashSet<String>()
+    val autoOpen = ArrayList<PanNode>()     // 搜索时自动展开的文件夹（清空搜索时收回去）
+    val q get() = query.trim().lowercase()
     val name get() = PAN_PROVIDERS[provider] ?: link.optString("providerName", "网盘")
     val key get() = "$provider:$linkId"
 
@@ -145,8 +154,12 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
         PanEngine.onTasks = { checkBatches() }
         PanEngine.onCaptcha = { fetchCaptcha() }
         PanEngine.onAddProgress = { p ->
-            shares.firstOrNull { it.adding && it.session == p.optString("sessionId") }?.let {
+            val sid = p.optString("sessionId")
+            shares.firstOrNull { it.adding && it.session == sid }?.let {
                 it.addNote = "正在读取文件夹：已读 ${p.optInt("folders")} 个，找到 ${p.optInt("files")} 个文件"
+            }
+            shares.firstOrNull { it.treeLoading && it.session == sid }?.let {      // 搜索时读取全部文件夹
+                it.treeNote = "正在读取文件夹：已读 ${p.optInt("folders")} 个…"
             }
         }
         PanEngine.onListProgress = { onListProgress(it) }
@@ -202,6 +215,9 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
         s.pwd = pwd
         s.state = "opening"
         s.error = ""
+        if (s.treeReq != 0L) PanEngine.cancel(s.treeReq)
+        s.treeReq = 0
+        s.treeLoading = false
         if (s.session.isNotEmpty()) PanEngine.call("closeShare", JSONObject().put("sessionId", s.session))
         s.session = ""
         s.req = PanEngine.call("openShare", JSONObject().put("link", s.link).put("pwd", pwd)) { r, e ->
@@ -220,6 +236,10 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
                     val entries = res.optJSONArray("entries") ?: JSONArray()
                     s.roots.clear()
                     for (i in 0 until entries.length()) s.roots.add(PanNode(entries.getJSONObject(i), 0, null))
+                    s.query = ""
+                    s.treeNote = ""
+                    s.treeAsked.clear()
+                    s.autoOpen.clear()
                     s.title = res.optString("title").ifEmpty { s.roots.firstOrNull()?.name ?: s.link.optString("url") }
                     s.state = "list"
                     recordParse(s)
@@ -245,6 +265,7 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
 
     fun remove(s: PanShare) {
         if (s.req != 0L) PanEngine.cancel(s.req)
+        if (s.treeReq != 0L) PanEngine.cancel(s.treeReq)
         if (s.session.isNotEmpty()) PanEngine.call("closeShare", JSONObject().put("sessionId", s.session))
         shares.remove(s)
     }
@@ -329,7 +350,111 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
         updateUp(p.parent)
     }
 
-    fun setAll(s: PanShare, on: Boolean) = s.roots.forEach { setDown(it, if (on) ToggleableState.On else ToggleableState.Off) }
+    /** 全选 / 全不选；搜索时只管搜到的那些 */
+    fun setAll(s: PanShare, on: Boolean) {
+        val st = if (on) ToggleableState.On else ToggleableState.Off
+        if (s.q.isEmpty()) s.roots.forEach { setDown(it, st) }
+        else matches(s).forEach { setDown(it, st); updateUp(it.parent) }
+    }
+
+    // ---- 搜索（网盘文件太多时按文件名找）
+    fun search(s: PanShare, text: String) {
+        s.query = text
+        if (s.q.isEmpty()) {
+            s.autoOpen.forEach { it.expanded = false }
+            s.autoOpen.clear()
+            return
+        }
+        // 还没读过的文件夹（每一层）一次读完，读完再搜一遍
+        val need = unloadedDirs(s.roots, ArrayList()).filter { it !in s.treeAsked }
+        if (need.isNotEmpty() && s.treeReq == 0L && s.session.isNotEmpty()) {
+            s.treeAsked.addAll(need)
+            s.treeLoading = true
+            s.treeNote = "正在读取文件夹…"
+            s.treeReq = PanEngine.call("listTree", JSONObject().put("sessionId", s.session).put("ids", JSONArray(need))) { r, e ->
+                s.treeReq = 0
+                s.treeLoading = false
+                if (e.isNotEmpty()) {
+                    s.treeNote = "有的文件夹没读出来：$e"
+                    return@call
+                }
+                val res = r as? JSONObject ?: JSONObject()
+                fill(s.roots, res.optJSONObject("dirs") ?: JSONObject())
+                s.treeNote = when {
+                    res.optBoolean("truncated") -> "文件太多，只搜了前 2 万个"
+                    res.optInt("failed") > 0 -> "${res.optInt("failed")} 个文件夹没读出来"
+                    else -> ""
+                }
+                if (s.q.isNotEmpty()) openHits(s)
+            }
+        }
+        openHits(s)
+    }
+
+    private fun unloadedDirs(list: List<PanNode>, out: MutableList<String>): List<String> {
+        for (n in list) if (n.isDir) {
+            if (n.loaded || n.loading) unloadedDirs(n.children, out) else out.add(n.id)
+        }
+        return out
+    }
+
+    /** 把 listTree 读出来的内容（文件夹 ID → 里面的条目）填进还没读过的文件夹，一层层往下 */
+    private fun fill(list: List<PanNode>, dirs: JSONObject) {
+        for (n in list) {
+            if (!n.isDir) continue
+            if (!n.loaded && !n.loading) {
+                val arr = dirs.optJSONArray(n.id) ?: continue
+                n.loaded = true
+                n.children.clear()
+                for (i in 0 until arr.length()) n.children.add(child(n, arr.getJSONObject(i)))
+            }
+            fill(n.children, dirs)
+        }
+    }
+
+    /** 里面有搜到东西的文件夹自动展开（文件夹本身名字搜到时不往里展开，和电脑版一样） */
+    private fun openHits(s: PanShare) {
+        val q = s.q
+        fun walk(list: List<PanNode>, showAll: Boolean): Boolean {
+            var any = false
+            for (n in list) {
+                val hit = q in n.lname
+                val inner = n.children.isNotEmpty() && walk(n.children, showAll || hit)
+                if (inner && !hit && !showAll && !n.expanded) {
+                    n.expanded = true
+                    s.autoOpen.add(n)
+                }
+                if (hit || inner) any = true
+            }
+            return any
+        }
+        walk(s.roots, false)
+    }
+
+    /** 搜到的条目（文件夹名字搜到时就是文件夹本身，不再往里找） */
+    fun matches(s: PanShare): List<PanNode> {
+        val q = s.q
+        val out = ArrayList<PanNode>()
+        fun walk(list: List<PanNode>) {
+            for (n in list) if (q in n.lname) out.add(n) else if (n.isDir) walk(n.children)
+        }
+        if (q.isNotEmpty()) walk(s.roots)
+        return out
+    }
+
+    /** 搜到几个（每一层都算，和电脑版一样） */
+    fun hitCount(s: PanShare): Int {
+        val q = s.q
+        fun count(list: List<PanNode>): Int = list.sumOf { (if (q in it.lname) 1 else 0) + count(it.children) }
+        return if (q.isEmpty()) 0 else count(s.roots)
+    }
+
+    /** 只勾搜到的，别的全部取消 */
+    fun selectOnly(s: PanShare) {
+        val hits = matches(s)
+        s.roots.forEach { setDown(it, ToggleableState.Off) }
+        hits.forEach { setDown(it, ToggleableState.On); updateUp(it.parent) }
+    }
 
     /** 勾选的条目（整个勾上的文件夹只给文件夹本身，由引擎展开） */
     fun picked(s: PanShare): List<PanNode> {
@@ -345,9 +470,34 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
         return out
     }
 
-    /** 文件树里现在能看到的行（展开的文件夹带上里面的内容） */
+    /** 文件树里现在能看到的行（展开的文件夹带上里面的内容）。
+     *  搜索中：只有名字里有搜索词的和它们的上级文件夹；文件夹名字搜到时里面的照常显示（展开了才看得到） */
     fun visible(s: PanShare): List<PanNode> {
         val out = ArrayList<PanNode>()
+        val q = s.q
+        if (q.isNotEmpty()) {
+            val below = HashSet<PanNode>()      // 里面（任意一层）有搜到的东西的文件夹
+            fun mark(list: List<PanNode>): Boolean {
+                var any = false
+                for (n in list) {
+                    val inner = n.children.isNotEmpty() && mark(n.children)
+                    if (inner) below.add(n)
+                    if (inner || q in n.lname) any = true
+                }
+                return any
+            }
+            mark(s.roots)
+            fun walk(list: List<PanNode>, showAll: Boolean) {
+                for (n in list) {
+                    val hit = q in n.lname
+                    if (!showAll && !hit && n !in below) continue
+                    out.add(n)
+                    if (n.expanded) walk(n.children, showAll || hit)
+                }
+            }
+            walk(s.roots, false)
+            return out
+        }
         fun walk(list: List<PanNode>) {
             for (n in list) {
                 out.add(n)

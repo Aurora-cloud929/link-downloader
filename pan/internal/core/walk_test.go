@@ -183,3 +183,34 @@ func TestSeenLinksLimit(t *testing.T) {
 		t.Fatal("最早的记录应该已被丢掉")
 	}
 }
+
+func TestListTreeReadsEveryLevel(t *testing.T) {
+	sink := &progressSink{}
+	c := &Core{events: sink}
+	sess := &slowSession{}
+	sess.failOnce.Store("d/1", true) // 第一次失败，重试后能读出来
+	sess.missing = "d/2/0"           // 一直读不出来：只记进 Failed，不影响别的
+	res, err := c.listTree(context.Background(), "sid", sess, []string{"d"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// d 下面三层，每层 3 个子文件夹：1 + 3 + 9 + 27 = 40 个，少了读不出来的 d/2/0（它下面的 3 个也就读不到）
+	if got, want := len(res.Dirs), 40-1-3; got != want {
+		t.Fatalf("读到 %d 个文件夹，应该是 %d 个", got, want)
+	}
+	if res.Failed != 1 || res.Truncated {
+		t.Fatalf("Failed=%d Truncated=%v", res.Failed, res.Truncated)
+	}
+	if kids := res.Dirs["d/1"]; len(kids) != 5 || kids[0].ID != "d/1/0" || kids[4].ID != "d/1/f1" {
+		t.Fatalf("d/1 的内容不对：%v", kids)
+	}
+}
+
+func TestListTreeCancel(t *testing.T) {
+	c := &Core{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c.listTree(ctx, "sid", &slowSession{}, []string{"d"}); err == nil {
+		t.Fatal("取消后应该返回错误")
+	}
+}
