@@ -458,3 +458,14 @@ pan\            网盘账号（加密）、网盘下载任务和设置
 
 视频解析能力来自 [yt-dlp](https://github.com/yt-dlp/yt-dlp)；网盘部分来自 [PanDL 网盘下载器](https://github.com/MoyerZhang-Claude/cloud-drive-link-parsing)。
 各平台 logo 是各自的商标，只用来标识对应的分区。
+
+## 许可证
+
+本项目以 [GNU 通用公共许可证 第 3 版（GPL-3.0）](LICENSE) 开源，Copyright (C) 2026 MoyerZhang-Claude。
+
+- 可以自由使用、修改、再分发，也可以收费分发；
+- **分发修改过的版本（包括换个名字、加个界面重新发布）时，必须同样以 GPL-3.0 公开完整源代码**，并保留原作者署名和本许可证；
+- 本软件不附带任何担保。
+
+用到的第三方组件各自遵循自己的许可证：yt-dlp（Unlicense）、PySide6 / Qt（LGPL-3.0）、anacrolix/torrent（MPL-2.0）、
+FFmpeg（LGPL / GPL）、Chaquopy（MIT）等。
