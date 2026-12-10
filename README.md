@@ -1,3 +1,14 @@
+# link-downloader · macOS 社区版（Apple Silicon）
+
+> 这是社区维护的 **macOS（Apple Silicon）** 分支，基于上游 v2.7.0。
+> 官方只维护 Windows / Android；macOS 版由本仓库维护。
+>
+> **下载**：[Releases · v2.7.0-macos](https://github.com/Aurora-cloud929/link-downloader/releases/tag/v2.7.0-macos)（`.dmg` / `.zip`）
+> **构建**：`./build_macos.sh`（需 Go 1.23+、Python 3.10+）
+> 未做 Developer ID 公证，首次打开请右键 → 打开。
+
+---
+
 # 链接解析下载器
 
 ## 使用条款与免责声明
