@@ -9,6 +9,9 @@ if sys.stdout is None or sys.stderr is None:
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from app.platform_util import install_startfile_shim
+install_startfile_shim()
+
 if getattr(sys, 'frozen', False):
     # 打包版：如果在设置里更新过解析内核，优先使用 core_update 文件夹里的新版本
     from app import core_update
@@ -51,7 +54,7 @@ def selftest(out_path, urls):
         if browser.available():
             lines.insert(2, f'browser: {browser.find_browser()[1]} ok, {len(browser.read_cookies())} cookies')
         else:
-            lines.insert(2, 'browser: 没有找到 Edge / Chrome')
+            lines.insert(2, 'browser: 没有找到 Edge / Chrome / Chromium')
         browser.shutdown()
         blob = secure_store.protect(b'selftest')
         good = secure_store.unprotect(blob) == b'selftest' and b'selftest' not in blob

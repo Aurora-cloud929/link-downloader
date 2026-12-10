@@ -29,6 +29,8 @@ from . import (
 )
 from .bili_dialog import BiliLoginDialog
 from .config import DATA, ROOT, Settings, ffmpeg_dir
+from .platform_util import current_platform_key, install_startfile_shim, open_path, reveal_path
+install_startfile_shim()
 from .episode_dialog import EpisodeDialog
 from .folder_dialog import FolderDialog, TextDialog
 from .cloud_ui import CloudMixin, task_cloud_text
@@ -101,15 +103,13 @@ greeting = greetings.greeting       # 首页问候语：按时间、星期、节
 
 
 def reveal_in_explorer(path):
-    if path and os.path.exists(path):
-        subprocess.Popen(['explorer', '/select,', os.path.normpath(path)])
-    elif path and os.path.isdir(os.path.dirname(path)):
-        os.startfile(os.path.dirname(path))
+    if path:
+        reveal_path(path)
 
 
 def app_icon_path():
     for base in (ROOT, getattr(sys, '_MEIPASS', ROOT)):
-        p = os.path.join(base, 'app', 'icon.ico')
+        p = os.path.join(base, 'app', 'icon.ico' if sys.platform == 'win32' else 'icon.png')
         if os.path.isfile(p):
             return p
     return ''
@@ -3433,7 +3433,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             if clean:
                 update_ui.clean_downloads()
             try:
-                rel = app_update.check('windows', proxy=proxy)
+                rel = app_update.check(current_platform_key(), proxy=proxy)
             except Exception as e:  # noqa: BLE001
                 self.bridge.log.emit('info', f'检查软件新版本失败：{e}')
                 return
@@ -3894,9 +3894,12 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             if not self.settings.tray_hint_shown:
                 self.settings.tray_hint_shown = True
                 self._save_settings()
-                self._tray_message(APP_NAME, '软件已缩小到托盘，下载会继续进行。\n'
-                                             f'按 {self.settings.hotkey or "托盘菜单"} 可以解析剪贴板里的链接；'
-                                             '右键托盘图标选「退出」才会真正退出。')
+                if sys.platform == 'darwin':
+                    hint = '软件已缩小到菜单栏，下载会继续进行。\n从菜单栏图标可以解析剪贴板里的链接；从菜单栏图标选「退出」才会真正退出。'
+                else:
+                    hint = ('软件已缩小到托盘，下载会继续进行。\n'
+                            f'按 {self.settings.hotkey or "托盘菜单"} 可以解析剪贴板里的链接；右键托盘图标选「退出」才会真正退出。')
+                self._tray_message(APP_NAME, hint)
             return
         self._really_quit = False
         active = [t for t in self.manager.tasks if t.status in (core.RUNNING, core.MERGING, core.QUEUED)]

@@ -65,7 +65,8 @@ def reveal(path):
     if not path:
         return
     if os.path.isfile(path):
-        subprocess.Popen(['explorer', '/select,', os.path.normpath(path)])
+        from .platform_util import reveal_path
+        reveal_path(path)
     elif os.path.isdir(path):
         os.startfile(path)
     else:

@@ -1,0 +1,4 @@
+# macOS desktop dependencies. Keep the shared pins in requirements.txt and
+# add cryptography for Keychain-backed AES-GCM secure storage.
+-r requirements.txt
+cryptography>=42,<47

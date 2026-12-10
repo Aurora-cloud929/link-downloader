@@ -7,6 +7,7 @@
 - 用户文件夹（C:\\Users\\名字）换成 %USERPROFILE%，不暴露 Windows 用户名。
 """
 import logging
+import os
 import re
 
 # 网址参数、Cookie 里常见的敏感名字（不分大小写，要求是完整的名字：design= 不会被当成 sign=）
@@ -22,7 +23,7 @@ _NAMES = (
 _PARAM = re.compile(r'(?i)(?<![\w.\-])(' + '|'.join(re.escape(n) for n in sorted(_NAMES, key=len, reverse=True))
                     + r'|__secure-[\w\-]+)=([^&;\s\'"<>#]+)')
 _HEADER = re.compile(r'(?i)\b((?:set-)?cookie|authorization)\b(["\']?\s*[:=]\s*)[^\r\n]+')
-_HOME = re.compile(r'(?i)\b[a-z]:[\\/]+users[\\/]+[^\\/\s:*?"<>|]+')
+_HOME = re.compile(r'(?i)(?:\b[a-z]:[\\/]+users[\\/]+[^\\/\s:*?"<>|]+|/(?:Users|home)/[^/\s:*?"<>|]+)')
 
 
 def redact(text):
@@ -32,8 +33,8 @@ def redact(text):
         text = _PARAM.sub(lambda m: f'{m.group(1)}=***', text)
     if 'ookie' in text or 'uthorization' in text or 'OOKIE' in text or 'UTHORIZATION' in text:
         text = _HEADER.sub(lambda m: f'{m.group(1)}{m.group(2)}***', text)
-    if ':' in text:
-        text = _HOME.sub('%USERPROFILE%', text)
+    if ':' in text or '/' in text:
+        text = _HOME.sub('%USERPROFILE%' if os.name == 'nt' else '~', text)
     return text
 
 

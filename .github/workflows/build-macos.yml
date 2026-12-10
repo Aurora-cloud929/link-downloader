@@ -1,0 +1,39 @@
+name: Build macOS (Apple Silicon)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: macOS arm64 .app/.dmg/.zip
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: pan/go.mod
+          cache-dependency-path: pan/go.sum
+      - name: Build app
+        run: ./build_macos.sh
+      - name: Smoke check bundle
+        run: |
+          test -d "dist/链接解析下载器.app"
+          codesign --verify --deep --strict "dist/链接解析下载器.app"
+          file "dist/链接解析下载器.app/Contents/MacOS/链接解析下载器"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LinkDownloader-macos-arm64
+          path: |
+            dist/LinkDownloader-*-macos-arm64.zip
+            dist/LinkDownloader-*-macos-arm64.dmg
+            dist/SHA256SUMS-macos.txt
+          if-no-files-found: error

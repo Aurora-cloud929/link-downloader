@@ -268,7 +268,7 @@ class SettingsPanel(ui.Overlay):
         seg = Segmented([('system', 'monitor', '跟随系统'), ('light', 'sun', '浅色'), ('dark', 'moon', '深色')],
                         self.s.theme)
         seg.changed.connect(self.win.apply_theme)
-        self._row(lay, '主题', '跟随 Windows 的浅色 / 深色设置，或固定一种', seg)
+        self._row(lay, '主题', '跟随系统的浅色 / 深色设置，或固定一种', seg)
         self._row(lay, '深色时用纯黑（OLED）', '背景变成纯黑，OLED 屏上黑色部分不发光、更省电。已针对纯黑做了护眼处理：'
                   '文字不用纯白、滚动的内容放在深灰卡片上减少拖影、用细边框分层。看久了累眼可以关掉，用官方的深灰色',
                   self._toggle('dark_oled', on_change=self.win.apply_oled))
@@ -298,13 +298,19 @@ class SettingsPanel(ui.Overlay):
         nick.editingFinished.connect(set_nick)
         self._row(lay, '首页该怎么称呼你？', '显示在首页的问候语里，比如「晚上好，Moyer」；留空就只打招呼', nick)
         self._section(lay, '后台与快捷键')
-        self._row(lay, '关闭窗口时缩小到托盘', '下载在后台继续；右键托盘图标选「退出」才会真正退出', self._toggle('close_to_tray'))
+        tray_name = '菜单栏' if sys.platform == 'darwin' else '托盘'
+        self._row(lay, f'关闭窗口时缩小到{tray_name}', f'下载在后台继续；从{tray_name}图标选「退出」才会真正退出',
+                  self._toggle('close_to_tray'))
         self.hotkey_edit = QLineEdit(self.s.hotkey)
         self.hotkey_edit.setPlaceholderText('例如 Ctrl+Alt+D')
         self.hotkey_edit.setFixedWidth(180)
         self.hotkey_edit.editingFinished.connect(self._set_hotkey)
-        self.hotkey_desc = self._row(lay, '全局快捷键', '在任何地方复制视频链接后按下，软件会弹出来并开始解析；留空 = 不使用',
-                                     self.hotkey_edit)
+        if sys.platform == 'darwin':
+            self.hotkey_edit.setEnabled(False)
+            hotkey_hint = 'macOS 版暂不支持全局快捷键；可以从菜单栏图标解析剪贴板里的链接'
+        else:
+            hotkey_hint = '在任何地方复制视频链接后按下，软件会弹出来并开始解析；留空 = 不使用'
+        self.hotkey_desc = self._row(lay, '全局快捷键', hotkey_hint, self.hotkey_edit)
         self._row(lay, '剪贴板提示', '复制了新链接、切回本窗口时，在输入框上方提示是否解析',
                   self._toggle('auto_parse_clipboard'))
 
@@ -325,7 +331,7 @@ class SettingsPanel(ui.Overlay):
         latin = [f for f in fams if not f.startswith('@')]
         self._row(lay, '英文字体', '界面里的英文和数字用这个字体；中文不受影响。可以选电脑上已经安装的任何字体',
                   self._font_combo('font_latin', [('', '默认（VDSans，开源）')] + [(f, f) for f in latin], 260))
-        self._row(lay, '中文字体', '界面里的中文用这个字体', self._font_combo('font_cjk', [('', '默认（微软雅黑）')] +
+        self._row(lay, '中文字体', '界面里的中文用这个字体', self._font_combo('font_cjk', [('', '默认（系统黑体）')] +
                                                                 [(f, f) for f in cjk if f != 'Microsoft YaHei UI'], 260))
         self._row(lay, '标题字体', '首页问候语、页面标题等用的衬线字体（英文部分）',
                   self._font_combo('font_serif', [('', '默认（VDSerif，开源）')] + [(f, f) for f in latin], 260))
@@ -626,7 +632,7 @@ class SettingsPanel(ui.Overlay):
         self.site_other_desc.set_tip(f'需要登录才能看的其它网站：填网址，在打开的 {name} 窗口里登录' if have else '')
         self.site_other_desc.set_status(
             '登录信息加密保存在本机' if have else
-            '没有找到 Edge 或 Chrome，网站登录用不了：可以用下面「高级」里的 cookies 文件夹导入 cookies.txt')
+            '没有找到 Edge、Chrome 或 Chromium，网站登录用不了：可以用下面「高级」里的 cookies 文件夹导入 cookies.txt')
 
     def _site_login(self, site):
         from . import login_ui
@@ -701,7 +707,7 @@ class SettingsPanel(ui.Overlay):
                     box.addWidget(_btn('退出登录', lambda p=prov: self._pan_logout(p), 'danger'))
                 else:
                     desc.set_tip(a.get('note') or '')
-                    desc.set_status('未登录。登录信息加密保存在本机（只有当前 Windows 用户能解开）')
+                    desc.set_status('未登录。登录信息加密保存在本机（只有当前系统用户能解开）')
                     box.addWidget(_btn('扫码登录', lambda p=prov: self._pan_login(p), 'primary'))
                 desc.show()
         eng.call('accounts', None, done)
@@ -728,7 +734,7 @@ class SettingsPanel(ui.Overlay):
             box.addWidget(_btn('退出登录', self.win.tg_logout, 'danger'))
         else:
             desc.set_tip('解析 Telegram 频道、群组里的视频和音频要先登录（公开频道也要）。可以扫码，也可以用手机号 + 验证码')
-            desc.set_status('未登录。登录信息加密保存在本机（只有当前 Windows 用户能解开）' +
+            desc.set_status('未登录。登录信息加密保存在本机（只有当前系统用户能解开）' +
                             ('' if st.get('hasApi', True) else '；这个版本需要先填 API 凭据（登录窗口里有说明）'))
             box.addWidget(_btn('登录', lambda: self.win.tg_login(), 'primary'))
         desc.show()
@@ -1069,7 +1075,8 @@ class SettingsPanel(ui.Overlay):
 
         def work():
             try:
-                self._sig.app_done.emit(app_update.check('windows', proxy=proxy), '')
+                from .platform_util import current_platform_key
+                self._sig.app_done.emit(app_update.check(current_platform_key(), proxy=proxy), '')
             except Exception as e:  # noqa: BLE001
                 self._sig.app_done.emit(None, str(e))
         threading.Thread(target=work, daemon=True).start()

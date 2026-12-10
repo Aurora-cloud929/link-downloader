@@ -1,4 +1,4 @@
-"""子进程跟着软件一起退出（Windows Job Object）。
+"""子进程跟着软件一起退出（Windows Job Object / POSIX 进程组）。
 
 Windows 上父进程退出不会带走子进程：退出软件时如果正在合并音视频、生成弹幕版，ffmpeg 会留在后台继续跑，
 占着 CPU 和文件，用户还看不到；软件崩溃时网盘引擎、内置浏览器也会留下。
@@ -10,7 +10,10 @@ Windows 上父进程退出不会带走子进程：退出软件时如果正在合
 软件自己不进 Job：用 os.startfile 打开的播放器、资源管理器是用户要留着用的，不能跟着软件一起关。
 需要留下来的子进程（重启软件时的新进程）用 `with proc_job.detached():` 启动。
 """
+import atexit
 import ctypes
+import os
+import signal
 import subprocess
 import sys
 import threading
@@ -43,13 +46,58 @@ class _ExtendedLimits(ctypes.Structure):
                 ('PeakProcessMemoryUsed', ctypes.c_size_t), ('PeakJobMemoryUsed', ctypes.c_size_t)]
 
 
+_posix_installed = False
+_posix_children = set()
+_posix_lock = threading.Lock()
+
+
+def _posix_cleanup():
+    with _posix_lock:
+        pids = list(_posix_children)
+        _posix_children.clear()
+    for pid in pids:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+
+def _install_posix():
+    """POSIX 没有 Job Object：每个子进程单独成组，正常退出时整组结束。
+
+    同时剥掉 Windows 专属的 creationflags 参数（旧代码多处传入），否则
+    subprocess 在 macOS/Linux 上会直接抛 ValueError。detached() 里的进程
+    （打开文件、安装器等用户要留着的）不登记、不清理。
+    软件被强制杀死时 atexit 不会运行，这是与 Windows Job 的已知差异。
+    """
+    global _posix_installed
+    if _posix_installed:
+        return True
+    _posix_installed = True
+    original = subprocess.Popen.__init__
+
+    def init(self, *args, **kwargs):
+        kwargs.pop('creationflags', None)
+        detached = bool(getattr(_local, 'detached', 0))
+        if not detached:
+            kwargs.setdefault('start_new_session', True)
+        original(self, *args, **kwargs)
+        if not detached:
+            with _posix_lock:
+                _posix_children.add(self.pid)
+
+    subprocess.Popen.__init__ = init
+    atexit.register(_posix_cleanup)
+    return True
+
+
 def install():
     """程序启动时调用一次。返回是否生效（不是 Windows、或系统不允许时返回 False，软件照常运行）。"""
     global _job
     if _job is not None:
         return True
     if sys.platform != 'win32':
-        return False
+        return _install_posix()
     try:
         k32 = ctypes.WinDLL('kernel32', use_last_error=True)
         k32.CreateJobObjectW.restype = wintypes.HANDLE

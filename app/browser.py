@@ -1,7 +1,7 @@
 """内置浏览器：独立配置的 Edge（没有就用 Chrome）+ Chrome DevTools 协议（CDP）。
 
 不内嵌浏览器内核（QtWebEngine 会让安装包大 100 MB 以上），而是用电脑上已有的 Edge / Chrome，
-给它一个只属于本软件的配置目录（%APPDATA%\\VideoDownloader\\browser），通过 CDP 和它说话：
+给它一个只属于本软件的配置目录（数据目录下的 browser 文件夹），通过 CDP 和它说话：
 - 网站登录：在这个浏览器窗口里登录网站，再让浏览器把它自己解密好的 Cookie 交出来
   （新版 Chrome / Edge 的 Cookie 加了密，从外面读不出来；这样就绕开了）。
 - 网页资源嗅探：页面真正播放视频时监听网络请求（见 sniffer.py）。
@@ -14,7 +14,9 @@
 """
 import json
 import os
+import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -47,7 +49,30 @@ def _app_path(exe):
 
 
 def find_browser():
-    """电脑上的 Edge（优先）或 Chrome：返回 (路径, 名字)；都没有返回 (None, '')。"""
+    """电脑上的 Edge / Chrome / Chromium：返回 (路径, 名字)；都没有返回 (None, '')。"""
+    if sys.platform == 'darwin':
+        apps = [
+            ('Microsoft Edge', 'Edge', 'Microsoft Edge.app/Contents/MacOS/Microsoft Edge'),
+            ('Google Chrome', 'Chrome', 'Google Chrome.app/Contents/MacOS/Google Chrome'),
+            ('Chromium', 'Chromium', 'Chromium.app/Contents/MacOS/Chromium'),
+            ('Brave Browser', 'Brave', 'Brave Browser.app/Contents/MacOS/Brave Browser'),
+        ]
+        roots = ['/Applications', os.path.expanduser('~/Applications')]
+        for _app, name, rel in apps:
+            for root in roots:
+                path = os.path.join(root, rel)
+                if os.path.isfile(path) and os.access(path, os.X_OK):
+                    return path, name
+        return None, ''
+    if os.name != 'nt':
+        import shutil
+        for exe, name in [('microsoft-edge', 'Edge'), ('google-chrome', 'Chrome'),
+                          ('google-chrome-stable', 'Chrome'), ('chromium', 'Chromium'),
+                          ('chromium-browser', 'Chromium'), ('brave-browser', 'Brave')]:
+            path = shutil.which(exe)
+            if path:
+                return path, name
+        return None, ''
     env = os.environ.get
     roots = [env('ProgramFiles(x86)'), env('ProgramFiles'), env('LOCALAPPDATA')]
     cands = [('msedge.exe', 'Edge', r'Microsoft\Edge\Application\msedge.exe'),
@@ -63,7 +88,7 @@ def find_browser():
 
 
 def available():
-    return os.name == 'nt' and bool(find_browser()[0])
+    return bool(find_browser()[0])
 
 
 # ---------------------------------------------------------------- CDP 连接
@@ -157,7 +182,7 @@ class Browser:
     def __init__(self, headless=False, url='about:blank'):
         exe, self.name = find_browser()
         if not exe:
-            raise BrowserError('没有找到 Edge 或 Chrome 浏览器')
+            raise BrowserError('没有找到 Edge、Chrome 或 Chromium 浏览器')
         os.makedirs(PROFILE_DIR, exist_ok=True)
         try:
             os.remove(_PORT_FILE)           # 上次留下的端口号已经没用了
@@ -171,8 +196,13 @@ class Browser:
             args += ['--headless=new', '--disable-gpu', '--mute-audio']
         args.append(url)
         # 这个进程在软件的 Job 里：软件退出（包括崩溃）时它跟着结束，不会留下开着调试端口的浏览器
+        popen_kw = {}
+        if os.name == 'nt':
+            popen_kw['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        else:
+            popen_kw['start_new_session'] = True
         self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                                     stderr=subprocess.DEVNULL, **popen_kw)
         try:
             self.cdp = Cdp(self._wait_ws())
         except Exception:
@@ -236,8 +266,17 @@ class Browser:
             pass
         if self.proc.poll() is None:
             # 浏览器是多进程的：连它启动的子进程一起结束
-            subprocess.run(['taskkill', '/F', '/T', '/PID', str(self.proc.pid)], capture_output=True,
-                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            if os.name == 'nt':
+                subprocess.run(['taskkill', '/F', '/T', '/PID', str(self.proc.pid)], capture_output=True,
+                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            else:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        self.proc.kill()
+                    except OSError:
+                        pass
         try:
             os.remove(_PORT_FILE)
         except OSError:
@@ -254,6 +293,19 @@ _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 def profile_processes():
     """用这个配置目录运行着的浏览器进程：[(进程号, 是不是主进程)]。"""
+    if os.name != 'nt':
+        try:
+            out = subprocess.run(['ps', '-axo', 'pid=,command='], capture_output=True,
+                                 text=True, timeout=20).stdout
+        except (OSError, subprocess.SubprocessError):
+            return []
+        rows = []
+        needle = f'--user-data-dir={PROFILE_DIR}'
+        for line in out.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].isdigit() and needle in parts[1]:
+                rows.append((int(parts[0]), '--type=' not in parts[1]))
+        return rows
     needle = PROFILE_DIR.replace("'", "''")
     ps = ("Get-CimInstance Win32_Process -Filter \"Name='msedge.exe' OR Name='chrome.exe'\" | "
           f"Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{needle}') }} | "
@@ -275,14 +327,15 @@ def open_plain(url):
     """用普通方式（没有调试端口、没有自动化标记）在软件自己的配置里打开一个浏览器窗口。"""
     exe, _name = find_browser()
     if not exe:
-        raise BrowserError('没有找到 Edge 或 Chrome 浏览器')
+        raise BrowserError('没有找到 Edge、Chrome 或 Chromium 浏览器')
     close_window()                      # 这个配置目录同一时间只能有一个浏览器：先关掉嗅探 / 刷新开着的
     if profile_processes():
         close_plain()
     os.makedirs(PROFILE_DIR, exist_ok=True)
+    kw = {} if os.name == 'nt' else {'start_new_session': True}
     subprocess.Popen([exe, f'--user-data-dir={PROFILE_DIR}', '--no-first-run', '--no-default-browser-check',
                       '--disable-background-mode', url],
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)
 
 
 def plain_open():
@@ -295,13 +348,25 @@ def close_plain(timeout=10):
     procs = profile_processes()
     for pid, main in procs:
         if main:
-            subprocess.run(['taskkill', '/PID', str(pid)], capture_output=True, creationflags=_NO_WINDOW)
+            if os.name == 'nt':
+                subprocess.run(['taskkill', '/PID', str(pid)], capture_output=True, creationflags=_NO_WINDOW)
+            else:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
     t0 = time.monotonic()
     while procs and time.monotonic() - t0 < timeout:
         time.sleep(0.5)
         procs = profile_processes()
     for pid, _main in procs:
-        subprocess.run(['taskkill', '/F', '/T', '/PID', str(pid)], capture_output=True, creationflags=_NO_WINDOW)
+        if os.name == 'nt':
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(pid)], capture_output=True, creationflags=_NO_WINDOW)
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
     if procs:
         time.sleep(1)
 

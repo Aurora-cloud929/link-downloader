@@ -2,13 +2,19 @@
 
 B站登录、网站 Cookie 这类能直接当成账号用的东西不落明文：
 - Windows：用系统的 DPAPI 加密，只有当前 Windows 用户能解开（和谷歌云盘令牌、网盘账号同一种做法）。
+- macOS：随机主密钥保存在登录钥匙串，数据用 AES-256-GCM 加密。
 - 安卓：android_bridge 启动时用 set_backend() 装上 Kotlin 端的加解密（密钥在 Android Keystore 里，导不出来）。
 文件格式：4 字节标记 + 密文。读出来只放在内存里，不写临时文件。
 """
+import base64
 import ctypes
 import http.cookiejar
 import json
 import os
+import secrets
+import shutil
+import subprocess
+import sys
 import threading
 
 MAGIC = b'VDS1'             # 加密的
@@ -44,10 +50,77 @@ def dpapi(data, protect):
     finally:
         kernel32.LocalFree(out.pbData)
 
+# ---------------------------------------------------------------- macOS Keychain + AES-GCM
+_KEYCHAIN_SERVICE = 'VideoDownloader.SecureStore'
+_key_cache = {}
+
+
+def _keychain_key(account):
+    """从登录钥匙串取（没有就生成并存入）32 字节随机密钥。"""
+    if account in _key_cache:
+        return _key_cache[account]
+    security = shutil.which('security') or '/usr/bin/security'
+    try:
+        out = subprocess.run([security, 'find-generic-password', '-a', account,
+                              '-s', _KEYCHAIN_SERVICE, '-w'],
+                             capture_output=True, text=True, timeout=20)
+        if out.returncode == 0:
+            key = base64.b64decode(out.stdout.strip(), validate=True)
+            if len(key) == 32:
+                _key_cache[account] = key
+                return key
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    key = secrets.token_bytes(32)
+    out = subprocess.run([security, 'add-generic-password', '-U', '-a', account,
+                          '-s', _KEYCHAIN_SERVICE, '-w', base64.b64encode(key).decode()],
+                         capture_output=True, text=True, timeout=20)
+    if out.returncode != 0:
+        raise OSError('无法把加密密钥保存到 macOS 钥匙串')
+    _key_cache[account] = key
+    return key
+
+
+def _mac_cipher():
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError as e:
+        raise OSError('macOS 版缺少 cryptography 依赖，无法加密保存登录信息') from e
+    return AESGCM(_keychain_key('master-key'))
+
+
+def _mac_protect(data):
+    nonce = secrets.token_bytes(12)
+    return nonce + _mac_cipher().encrypt(nonce, data, b'VideoDownloader.SecureStore.v1')
+
+
+def _mac_unprotect(data):
+    if len(data) < 12:
+        raise OSError('登录信息文件已损坏')
+    try:
+        return _mac_cipher().decrypt(data[:12], data[12:], b'VideoDownloader.SecureStore.v1')
+    except Exception as e:
+        raise OSError('这台 Mac 解不开这个登录信息文件') from e
+
+
+def pan_engine_key_hex():
+    """网盘引擎账号加密密钥（macOS）：密钥本体只放在钥匙串，启动引擎时经环境变量传入。"""
+    if sys.platform != 'darwin':
+        return ''
+    return _keychain_key('pan-engine-key').hex()
+
 
 def available():
-    """这台设备能不能真的加密（安卓装了 Keystore 后端，或者是 Windows）"""
-    return bool(_backend) or os.name == 'nt'
+    """这台设备能不能真的加密（Keystore / DPAPI / macOS 钥匙串）"""
+    if _backend or os.name == 'nt':
+        return True
+    if sys.platform == 'darwin':
+        try:
+            import cryptography  # noqa: F401
+            return bool(shutil.which('security') or os.path.isfile('/usr/bin/security'))
+        except ImportError:
+            return False
+    return False
 
 
 def protect(data):
@@ -55,6 +128,8 @@ def protect(data):
         return MAGIC + _backend[0](data)
     if os.name == 'nt':
         return MAGIC + dpapi(data, True)
+    if sys.platform == 'darwin':
+        return MAGIC + _mac_protect(data)
     return MAGIC_PLAIN + data
 
 
@@ -68,6 +143,8 @@ def unprotect(blob):
         return _backend[1](body)
     if os.name == 'nt':
         return dpapi(body, False)
+    if sys.platform == 'darwin':
+        return _mac_unprotect(body)
     raise OSError('这台设备解不开这个文件')
 
 
@@ -80,6 +157,8 @@ def write(path, data):
     with _lock:
         with open(tmp, 'wb') as f:
             f.write(blob)
+        if os.name != 'nt':
+            os.chmod(tmp, 0o600)
         os.replace(tmp, path)
 
 

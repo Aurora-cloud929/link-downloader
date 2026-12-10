@@ -4,6 +4,8 @@ import shutil
 import sys
 from dataclasses import asdict, dataclass, field, fields
 
+from .platform_util import data_base, exe_name
+
 
 def app_root():
     """程序所在目录：源码运行时为项目根目录，打包后为 exe 所在目录。只放程序文件（ffmpeg、网盘引擎等），不写数据。"""
@@ -13,9 +15,17 @@ def app_root():
 
 
 def data_root():
-    """用户数据目录 %APPDATA%\\VideoDownloader：设置、下载历史、未完成的任务、网站登录信息、头像、日志、内核更新。
-    装在 Program Files 里也能写；卸载 / 升级软件不会丢。B站登录和网盘账号本来就在这里。"""
-    return os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'VideoDownloader')
+    """用户数据目录：Windows 为 %APPDATA%\\VideoDownloader，macOS 为
+    ~/Library/Application Support/VideoDownloader。设置、下载历史、未完成的任务、
+    网站登录信息、头像、日志、内核更新都放在这里，卸载 / 升级软件不会丢。"""
+    # LINK_DOWNLOADER_DATA_DIR 便于测试和便携使用；APPDATA 保留旧的 Windows/测试约定。
+    override = os.environ.get('LINK_DOWNLOADER_DATA_DIR')
+    if override:
+        return override
+    if sys.platform != 'win32' and os.environ.get('APPDATA'):
+        # 旧离线测试用 APPDATA 把数据目录指到临时目录；真实 macOS 环境通常没有这个变量。
+        return os.path.join(os.environ['APPDATA'], 'VideoDownloader')
+    return os.path.join(data_base(), 'VideoDownloader')
 
 
 ROOT = app_root()
@@ -171,7 +181,7 @@ class Settings:
     font_scale: int = 100         # 设置 → 字体：整体字号（%）
     side_font_scale: int = 100    # 侧边栏字号（在整体字号的基础上，%）
     font_latin: str = ''          # 英文用的字体（空 = 自带的 VDSans）
-    font_cjk: str = ''            # 中文用的字体（空 = 微软雅黑）
+    font_cjk: str = ''            # 中文用的字体（空 = 系统黑体）
     font_serif: str = ''          # 标题用的衬线字体（空 = 自带的 VDSerif）
     dark_oled: bool = False       # 深色时用纯黑（OLED）
     theme: str = 'system'         # 外观：system 跟随系统 / light / dark
@@ -219,7 +229,14 @@ class Settings:
 
 
 def ffmpeg_dir():
-    for d in (os.path.join(ROOT, 'ffmpeg'), os.path.join(getattr(sys, '_MEIPASS', ROOT), 'ffmpeg')):
-        if os.path.isfile(os.path.join(d, 'ffmpeg.exe')):
+    """找到自带或系统安装的 ffmpeg 所在目录；找不到返回 None。"""
+    name = exe_name('ffmpeg')
+    roots = [ROOT, getattr(sys, '_MEIPASS', ROOT),
+             os.path.join(ROOT, '..', 'Resources'),
+             os.path.join(getattr(sys, '_MEIPASS', ROOT), '..', 'Resources')]
+    for root in roots:
+        d = os.path.normpath(os.path.join(root, 'ffmpeg'))
+        if os.path.isfile(os.path.join(d, name)):
             return d
-    return None
+    found = shutil.which('ffmpeg')
+    return os.path.dirname(found) if found else None

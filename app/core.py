@@ -121,8 +121,9 @@ def needs_login(raw):
 
 def site_cookies_fresh(url, log=None, force=False):
     """解析 / 下载之前：这个网站是用内置浏览器登录的话，Cookie 有一阵没读了就从浏览器再读一次（见 site_login.py）。
-    返回是否重新读了。只有 Windows 电脑版有内置浏览器。"""
-    if os.name != 'nt':
+    返回是否重新读了。"""
+    from . import browser
+    if not browser.available():
         return False
     try:
         from . import site_login
@@ -134,7 +135,8 @@ def site_cookies_fresh(url, log=None, force=False):
 
 
 def site_logged_in(url):
-    if os.name != 'nt':
+    from . import browser
+    if not browser.available():
         return False
     try:
         from . import site_login
@@ -224,7 +226,7 @@ def _find_js_runtimes(verify=True):
     for name in ('deno', 'node', 'bun'):
         if name in runtimes:
             continue
-        bundled = os.path.join(ROOT, 'runtime', f'{name}.exe')
+        bundled = os.path.join(ROOT, 'runtime', name + ('.exe' if os.name == 'nt' else ''))
         if os.path.isfile(bundled):
             runtimes[name] = {'path': bundled}
         elif shutil.which(name):
@@ -1639,7 +1641,7 @@ class DownloadManager:
             task.burned_path = out
             task.extras.append('burned')
             return
-        ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg.exe')
+        ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')
         if not os.path.isfile(ff):
             return
         fps = s.danmaku_fps if s.danmaku_fps in (60, 120) else 60

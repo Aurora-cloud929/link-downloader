@@ -23,11 +23,13 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from . import APP_VERSION
 from .bilibili import DATA_DIR as USER_DIR
 from .config import ROOT
+from .platform_util import data_base, exe_name
+from . import secure_store
 
 log = logging.getLogger(__name__)
 
 DATA_DIR = os.path.join(USER_DIR, 'pan')
-OLD_PANDL_DIR = os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'PanDL')
+OLD_PANDL_DIR = os.path.join(data_base(), 'PanDL')
 
 # 平台 ID → 名称（顺序就是界面里的顺序）
 PROVIDERS = {'baidu': '百度网盘', 'quark': '夸克网盘', 'pan123': '123云盘', 'mega': 'Mega',
@@ -72,9 +74,14 @@ def magnet_links(text):
 
 def engine_path():
     """打包版在 _internal 里；源码运行时在 pan/bin（用 编译网盘引擎.bat 生成）。"""
+    name = exe_name('pan-engine')
     if getattr(sys, 'frozen', False):
-        return os.path.join(getattr(sys, '_MEIPASS', os.path.dirname(sys.executable)), 'pan-engine.exe')
-    return os.path.join(ROOT, 'pan', 'bin', 'pan-engine.exe')
+        for base in (getattr(sys, '_MEIPASS', ''), os.path.dirname(sys.executable),
+                     os.path.normpath(os.path.join(os.path.dirname(sys.executable), '..', 'Resources'))):
+            if base and os.path.isfile(os.path.join(base, name)):
+                return os.path.join(base, name)
+        return os.path.join(getattr(sys, '_MEIPASS', os.path.dirname(sys.executable)), name)
+    return os.path.join(ROOT, 'pan', 'bin', name)
 
 
 def migrate_pandl_accounts():
@@ -142,9 +149,18 @@ class Engine(QObject):
         migrate_pandl_accounts()
         os.makedirs(DATA_DIR, exist_ok=True)
         try:
+            env = os.environ.copy()
+            if sys.platform == 'darwin':
+                # Go 引擎在非 Windows 平台默认不加密账号；把 Keychain 里保管的
+                # 随机密钥经环境变量交给它（引擎读完即 unset），账号文件用 AES-GCM 保存。
+                try:
+                    env['PAN_ENGINE_KEY'] = secure_store.pan_engine_key_hex()
+                except OSError as e:
+                    self._fail(f'无法从 macOS 钥匙串读取网盘账号加密密钥：{e}')
+                    return
             self.proc = subprocess.Popen(
                 [exe, '-data', DATA_DIR, '-download', download_dir, '-app-version', APP_VERSION],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except OSError as e:
             self._fail(f'网盘解析组件启动失败：{e}')

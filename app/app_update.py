@@ -32,9 +32,12 @@ _API = f'https://api.github.com/repos/{REPO}/releases/latest'
 
 _ASSET = {
     'windows': re.compile(r'^LinkDownloader-(\d+(?:\.\d+)*)-windows(?:-setup\.exe|\.zip)$'),
+    'macos': re.compile(r'^LinkDownloader-(\d+(?:\.\d+)*)-macos(?:-arm64)?(?:\.dmg|\.zip)$'),
     'android': re.compile(r'^LinkDownloader-(\d+(?:\.\d+)*)-android\.apk$'),
 }
-_PLATFORM_TAGS = {'windows': ('电脑版', 'Windows', 'PC', '桌面版'), 'android': ('安卓版', 'Android', '手机版')}
+_PLATFORM_TAGS = {'windows': ('Windows', 'PC'), 'macos': ('macOS', 'Mac'),
+                  'android': ('安卓版', 'Android', '手机版')}
+_DESKTOP_TAGS = ('电脑版', '桌面版')   # Windows/macOS 都算自己，安卓版算别人的
 GROUPS = ('新功能', '改进', '修复')
 
 
@@ -52,8 +55,10 @@ def parse_notes(body, platform):
         end = next((i for i in range(start + 1, len(lines)) if re.match(r'##\s+\S', lines[i].strip())
                     and not lines[i].strip().startswith('###')), len(lines))
         lines = lines[start + 1:end]
-    mine = _PLATFORM_TAGS.get(platform, ())
+    mine = _PLATFORM_TAGS.get(platform, ()) + (_DESKTOP_TAGS if platform in ('windows', 'macos') else ())
     others = [t for p, tags in _PLATFORM_TAGS.items() if p != platform for t in tags]
+    if platform == 'android':
+        others += list(_DESKTOP_TAGS)
     groups, plain = [], []
     cur = None
     skipping = False
@@ -110,7 +115,7 @@ def parse_release(data, platform, current=APP_VERSION):
             continue
         v = m.group(1)
         # 同一版本有安装包和压缩包时，优先给安装包
-        if best is None or _norm(v) > _norm(best) or (v == best and a['name'].endswith('-setup.exe')):
+        if best is None or _norm(v) > _norm(best) or (v == best and a['name'].endswith(('-setup.exe', '.dmg'))):
             best, asset = v, a
     if not best or _norm(best) <= _norm(current):
         return None
@@ -151,7 +156,7 @@ def download_installer(rel, folder, progress=None, cancelled=None, timeout=60, p
     """电脑版应用内更新：把安装包下载到 folder，核对 GitHub 给出的 sha256，返回文件路径。
     没有校验值、或者校验不通过，一律抛异常并删掉文件——来路说不清的安装包绝不运行。
     之前已经下载好、校验也对得上的（下载完选了「稍后安装」）直接用，不重新下载。取消时抛 InterruptedError。"""
-    if not rel.get('download') or not rel.get('name', '').endswith('-setup.exe'):
+    if not rel.get('download') or not re.match(r'^LinkDownloader-[\d.]+-(?:windows-setup\.exe|macos(?:-arm64)?\.(?:dmg|zip))$', rel.get('name', '')):
         raise RuntimeError('这个版本没有可以直接安装的安装包，请到下载页下载')
     if not rel.get('digest'):
         raise RuntimeError('GitHub 没有给出这个安装包的校验值，为安全起见不自动安装，请到下载页下载')

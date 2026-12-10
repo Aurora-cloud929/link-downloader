@@ -11,6 +11,7 @@ import json
 import os
 import platform
 import re
+import sys
 import threading
 import time
 import urllib.request
@@ -19,7 +20,7 @@ import zipfile
 from .config import DATA
 
 RUNTIME_DIR = os.path.join(DATA, 'runtime')
-DENO = os.path.join(RUNTIME_DIR, 'deno.exe')
+DENO = os.path.join(RUNTIME_DIR, 'deno.exe' if os.name == 'nt' else 'deno')
 META = os.path.join(RUNTIME_DIR, 'runtime.json')
 CHECK_EVERY = 7 * 86400
 
@@ -41,12 +42,15 @@ def _log(level, msg):
 
 def _asset_name():
     arch = 'aarch64' if platform.machine().upper() in ('ARM64', 'AARCH64') else 'x86_64'
+    if sys.platform == 'darwin':
+        return f'deno-{arch}-apple-darwin.zip'
     return f'deno-{arch}-pc-windows-msvc.zip'
 
 
 def supported():
-    """只有 Windows 电脑版需要（安卓版用系统 WebView 的 V8）。"""
-    return os.name == 'nt' and platform.machine().upper() in ('AMD64', 'X86_64', 'ARM64', 'AARCH64')
+    """桌面版需要（安卓版用系统 WebView 的 V8）。"""
+    return (os.name == 'nt' or sys.platform == 'darwin') and \
+        platform.machine().upper() in ('AMD64', 'X86_64', 'ARM64', 'AARCH64')
 
 
 def _opener(proxy=''):
@@ -158,10 +162,12 @@ def install(progress=None, proxy=''):
         if h.hexdigest().lower() != sha:
             raise RuntimeError('下载的 YouTube 组件校验不通过（可能下载不完整），请重试')
         tmp_exe = DENO + '.new'
-        with zipfile.ZipFile(part) as z, z.open('deno.exe') as src, open(tmp_exe, 'wb') as dst:
+        with zipfile.ZipFile(part) as z, z.open(os.path.basename(DENO)) as src, open(tmp_exe, 'wb') as dst:
             while chunk := src.read(1024 * 1024):
                 dst.write(chunk)
         exe_sha = _sha256(tmp_exe)
+        if os.name != 'nt':
+            os.chmod(tmp_exe, 0o755)
         os.replace(tmp_exe, DENO)           # 正在被使用时会失败：下次再装
     finally:
         for p in (part, DENO + '.new'):

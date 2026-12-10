@@ -63,13 +63,15 @@ def rich(text):
 
 
 def installed_copy():
-    """是不是用安装包装的（程序文件夹里有卸载程序）：只有这种才能用新的安装包直接升级。"""
+    """是不是打包版：Windows 看卸载程序，macOS 看 .app 包。"""
+    if sys.platform == 'darwin':
+        return bool(getattr(sys, 'frozen', False))
     return bool(getattr(sys, 'frozen', False)) and os.path.exists(os.path.join(ROOT, 'unins000.exe'))
 
 
 def can_install(rel):
     return bool(installed_copy() and rel.get('digest') and rel.get('download')
-                and (rel.get('name') or '').endswith('-setup.exe'))
+                and (rel.get('name') or '').endswith(('-setup.exe', '.dmg', '.zip')))
 
 
 def clean_downloads():
@@ -79,7 +81,7 @@ def clean_downloads():
     except OSError:
         return
     for name in names:
-        m = re.match(r'LinkDownloader-(\d+(?:\.\d+)*)-windows-setup\.exe(\.part)?$', name)
+        m = re.match(r'LinkDownloader-(\d+(?:\.\d+)*)-(?:windows-setup\.exe|macos(?:-arm64)?\.(?:dmg|zip))(\.part)?$', name)
         if m and (m.group(2) or app_update._norm(m.group(1)) <= app_update._norm(APP_VERSION)):
             try:
                 os.remove(os.path.join(UPDATE_DIR, name))
@@ -90,6 +92,10 @@ def clean_downloads():
 def run_installer(path):
     """启动安装程序（它不跟着软件一起退出）。/SILENT：不用再点一遍「下一步」，只显示安装进度，装完自动打开新版。"""
     with proc_job.detached():
+        if sys.platform == 'darwin':
+            from .platform_util import open_path
+            open_path(path)          # 打开 .dmg/.zip，由用户拖入「应用程序」替换
+            return
         try:
             subprocess.Popen([path, '/SILENT', '/NORESTART'], close_fds=True,
                              creationflags=getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0))

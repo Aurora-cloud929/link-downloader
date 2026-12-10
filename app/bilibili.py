@@ -15,7 +15,7 @@ import time
 from . import secure_store
 from .config import ROOT
 
-DATA_DIR = os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'VideoDownloader')
+from .config import DATA as DATA_DIR  # 与主程序共用同一数据目录（macOS/Windows 各自的系统位置）
 COOKIE_PATH = os.path.join(DATA_DIR, 'bilibili.bin')
 META_PATH = os.path.join(DATA_DIR, 'bilibili_meta.bin')
 # 2.5 之前的明文文件（更早的版本还放在程序目录的 cookies 文件夹里）
